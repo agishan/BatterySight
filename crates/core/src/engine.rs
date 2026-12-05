@@ -4,7 +4,7 @@
 //! under a [`Grant`] handed to it by the hub. It never reads a clock or
 //! touches a handle; the hub decides what reaches the device.
 
-use crate::engines::hidpp::frame::{FIRST_REGISTER_SUB_ID, LONG, SHORT, SW_ID};
+use crate::engines::hidpp::frame::{self, FIRST_REGISTER_SUB_ID, LONG, SHORT};
 use crate::hid::{CollectionId, CollectionRole, ReportKind, ReportOrigin};
 use crate::model::{DeviceKey, DeviceUpdate, Presence};
 use crate::scheduler::{Capabilities, Grant, GrantId};
@@ -210,7 +210,7 @@ pub(crate) fn write_allowed<'a>(
                 ..
             } if destination.target() == HidppTarget::Device
                 && command < FIRST_REGISTER_SUB_ID
-                && address & 0x0F == SW_ID
+                && frame::is_ours(address & 0x0F)
                 && address >> 4 == function
                 && *feature_id
                     .get_or_insert_with(|| engine.feature_id_for_index(index, command))

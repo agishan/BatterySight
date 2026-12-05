@@ -26,25 +26,26 @@ out short 10 01 00 1B 00 00 5A
 # 4.5 s pass: the ping timed out and was dropped, no write.
 @t+4500
 # The late reply: a sign of life from an unregistered slot -> Connected grant
-# on the receiver -> ping slot 1 again.
+# on the receiver -> ping slot 1 again. It carries the dropped ping's software
+# id 0xB, still ours; the ping was given up, so new requests carry 0xC.
 in  long  11 01 00 1B 04 02 5A
-out short 10 01 00 1B 00 00 5A
+out short 10 01 00 1C 00 00 5A
 # Now awake, it answers at once and is discovered.
-in  long  11 01 00 1B 04 02 5A
-out short 10 01 00 0B 00 05 00
-in  long  11 01 00 0B 03
-out short 10 01 00 0B 00 03 00
-in  long  11 01 00 0B 02
-out short 10 01 00 0B 10 04 00
-in  long  11 01 00 0B 06
-out short 10 01 03 0B 00 00 00
-in  long  11 01 03 0B 10
-out short 10 01 03 1B 00 00 00
-in  long  11 01 03 1B 50 52 4F 20 58 20 53 75 70 65 72 6C 69 67 68 74
-out short 10 01 03 2B 00 00 00
-in  long  11 01 03 2B 03
-out short 10 01 02 0B 00 00 00
-in  long  11 01 02 0B 00 1A 2B 3C 4D
-out short 10 01 06 1B 00 00 00
+in  long  11 01 00 1C 04 02 5A
+out short 10 01 00 0C 00 05 00
+in  long  11 01 00 0C 03
+out short 10 01 00 0C 00 03 00
+in  long  11 01 00 0C 02
+out short 10 01 00 0C 10 04 00
+in  long  11 01 00 0C 06
+out short 10 01 03 0C 00 00 00
+in  long  11 01 03 0C 10
+out short 10 01 03 1C 00 00 00
+in  long  11 01 03 1C 50 52 4F 20 58 20 53 75 70 65 72 6C 69 67 68 74
+out short 10 01 03 2C 00 00 00
+in  long  11 01 03 2C 03
+out short 10 01 02 0C 00 00 00
+in  long  11 01 02 0C 00 1A 2B 3C 4D
+out short 10 01 06 1C 00 00 00
 # 0x1004 fn 1: 80 %, discharging -> registered.
-in  long  11 01 06 1B 50 04 00 00
+in  long  11 01 06 1C 50 04 00 00

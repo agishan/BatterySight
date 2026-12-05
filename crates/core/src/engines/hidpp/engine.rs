@@ -36,7 +36,7 @@ use super::discovery::{
     self, Decoder, ERR_CONNECT_FAIL, ERR_RESOURCE_ERROR, ERR_UNKNOWN_DEVICE, Found,
     IdentityFeatures, Next, REG_BATTERY_CHARGE, REG_BATTERY_STATUS, Request, Step,
 };
-use super::frame::{FIRST_REGISTER_SUB_ID, LONG, Reply, ReplyAddress, SHORT, SW_ID};
+use super::frame::{self, FIRST_REGISTER_SUB_ID, LONG, Reply, ReplyAddress, SHORT, SW_ID};
 
 pub(crate) const COMMAND_ROLE: CollectionRole = discovery::COMMAND;
 
@@ -112,6 +112,8 @@ impl Conversation {
 struct InFlight {
     conversation: Conversation,
     request: Request,
+    /// The software id the request went out with: only a reply carrying it is its answer.
+    sw_id: u8,
     deadline: Ms,
 }
 
@@ -158,6 +160,9 @@ pub struct HidppEngine {
     no_in_use_push: bool,
     devices: BTreeMap<u8, Device>,
     in_flight: BTreeMap<u8, InFlight>,
+    /// Software id of the next feature request; moves on whenever a request is given up
+    /// ([`frame::next_sw_id`]), so its late reply is not taken for a later request's.
+    sw_id: u8,
     /// Indices whose link came up while unknown: discovered on the next group grant.
     pending: BTreeSet<u8>,
     /// Slots whose one late-reply rediscovery is used up; re-armed by a 0x41 for
@@ -260,6 +265,7 @@ impl HidppEngine {
             no_in_use_push: quirks.is_some_and(|q| q.no_in_use_push),
             devices: BTreeMap::new(),
             in_flight: BTreeMap::new(),
+            sw_id: SW_ID,
             pending: BTreeSet::new(),
             late_used: BTreeSet::new(),
             wpids: BTreeMap::new(),
@@ -340,11 +346,15 @@ impl HidppEngine {
             }
             return;
         }
+        if self.in_flight.contains_key(&index) {
+            // Replaced unanswered: its reply may still come.
+            self.give_up_request();
+        }
         actions.push(Action::Send {
             grant: c.grant,
             collection: self.out,
             kind: ReportKind::Output,
-            bytes: request.bytes(self.report_id, index),
+            bytes: request.bytes(self.report_id, index, self.sw_id),
             deadline: None,
         });
         let deadline = now.saturating_add(Ms::from(self.timeout(index)));
@@ -353,9 +363,16 @@ impl HidppEngine {
             InFlight {
                 conversation: c,
                 request,
+                sw_id: self.sw_id,
                 deadline,
             },
         );
+    }
+
+    /// A request in flight is dropped unanswered: later requests go out with the next
+    /// software id, so its reply, should it still come, answers none of them.
+    fn give_up_request(&mut self) {
+        self.sw_id = frame::next_sw_id(self.sw_id);
     }
 
     /// Pings each idle index in `indices`.
@@ -611,7 +628,9 @@ impl HidppEngine {
 
     /// The device on `index` is gone (unpaired): drop it so the next link-up rediscovers the index.
     fn forget(&mut self, index: u8, actions: &mut Vec<Action>) {
-        self.in_flight.remove(&index);
+        if self.in_flight.remove(&index).is_some() {
+            self.give_up_request();
+        }
         self.late_used.remove(&index);
         self.wpids.remove(&index);
         if let Some(d) = self.devices.remove(&index) {
@@ -644,7 +663,7 @@ impl HidppEngine {
         if self.receiver
             && RECEIVER_SLOTS.contains(&index)
             && sub < FIRST_REGISTER_SUB_ID
-            && address & 0x0F == SW_ID
+            && frame::is_ours(address & 0x0F)
         {
             self.late_reply(index, actions);
         }
@@ -860,7 +879,7 @@ impl Engine for HidppEngine {
             } else {
                 ReplyAddress::Exact(index)
             };
-            match f.request.reply(bytes, from) {
+            match f.request.reply(bytes, from, f.sw_id) {
                 Reply::NotMine => None,
                 reply => Some((index, reply)),
             }
@@ -889,6 +908,7 @@ impl Engine for HidppEngine {
             let Some(f) = self.in_flight.remove(&index) else {
                 continue;
             };
+            self.give_up_request();
             if self.discovering && index == DIRECT {
                 self.unanswered = true;
             }
@@ -1070,6 +1090,21 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         let mut f = head.to_vec();
         f.resize(20, 0);
         f
+    }
+
+    /// HID++ 2.0 feature request or reply `frame` carrying software id `sw_id`.
+    fn sw(mut frame: Vec<u8>, sw_id: u8) -> Vec<u8> {
+        let at = if frame[2] == 0xFF { 4 } else { 3 };
+        frame[at] = frame[at] & 0xF0 | sw_id;
+        frame
+    }
+
+    /// `script` with every frame carrying software id `sw_id`.
+    fn script_sw(script: Vec<(Vec<u8>, Vec<u8>)>, sw_id: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+        script
+            .into_iter()
+            .map(|(reply, want)| (sw(reply, sw_id), sw(want, sw_id)))
+            .collect()
     }
 
     fn grant(id: u32, subject: &DeviceKey, trigger: Trigger) -> Grant {
@@ -1998,7 +2033,8 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
 
         let gk = e.group_key();
         let a = e.on_grant(&grant_at(6, &gk, Trigger::Rediscovery, 6_002), 6_002);
-        assert_eq!(sent(&a), vec![headset_ping()]);
+        // The lookup was given up: the next software id.
+        assert_eq!(sent(&a), vec![sw(headset_ping(), 0x0C)]);
     }
 
     #[test]
@@ -2008,13 +2044,13 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         e.on_tick(6_001);
         let gk = e.group_key();
         let a = e.on_grant(&grant_at(6, &gk, Trigger::Rediscovery, 6_001), 6_001);
-        assert_eq!(sent(&a), vec![headset_ping()]);
+        assert_eq!(sent(&a), vec![sw(headset_ping(), 0x0C)]);
 
-        run(&mut e, &headset_script(), 6_002);
+        run(&mut e, &script_sw(headset_script(), 0x0C), 6_002);
         let a = input(
             &mut e,
             LONG_C,
-            &l(&[0x11, 0xFF, 0x08, 0x0B, 0x0E, 0xF4, 0x01]),
+            &l(&[0x11, 0xFF, 0x08, 0x0C, 0x0E, 0xF4, 0x01]),
             6_003,
         );
         assert!(matches!(a.as_slice(), [Action::Register { .. }]), "{a:?}");
@@ -2026,13 +2062,14 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         let mut e = headset_stalled();
         let gk = e.group_key();
         let mut now = 4_001;
-        for (id, delay) in (6..).zip([2_000, 10_000, 60_000]) {
+        // Each request given up moves the software id on, wrapping back to 0xB.
+        for ((id, delay), sw_id) in (6..).zip([2_000, 10_000, 60_000]).zip([0x0C, 0x0D, 0x0E]) {
             let retry_at = Some(now + delay);
             assert_eq!(e.on_tick(now), vec![Action::DiscoveryFailed { retry_at }]);
             now += delay;
             assert_eq!(e.on_tick(now), vec![Action::Rediscover]);
             let a = e.on_grant(&grant_at(id, &gk, Trigger::Rediscovery, now), now);
-            assert_eq!(sent(&a), vec![headset_ping()]);
+            assert_eq!(sent(&a), vec![sw(headset_ping(), sw_id)]);
             // The ping goes unanswered.
             now += Ms::from(DEVICE_TIMEOUT_MS);
         }
@@ -2273,7 +2310,8 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
                 grant: GrantId(2),
                 collection: SHORT_C,
                 kind: ReportKind::Output,
-                bytes: read,
+                // The first read was given up: a late reply to it is not the retry's.
+                bytes: sw(read, 0x0C),
                 deadline: None,
             }]
         );
@@ -2475,6 +2513,7 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
             1,
         );
         assert!(e.on_tick(1_000).is_empty());
+        let pings: Vec<_> = pings.into_iter().map(|p| sw(p, 0x0C)).collect();
         assert_eq!(sent(&e.on_tick(1_001)), pings);
     }
 
@@ -2499,13 +2538,14 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         // Already pending: a second late frame asks nothing more.
         assert!(input(&mut e, LONG_C, &late, 10 + 4_501).is_empty());
 
+        // The ping was given up: rediscovery uses the next software id.
         let a = e.on_grant(&grant(3, &gk, Trigger::Connected), 10 + 4_502);
-        assert_eq!(sent(&a), vec![s(&[0x10, 1, 0x00, 0x1B, 0x00, 0x00, 0x5A])]);
-        run(&mut e, &mouse_script(), 10 + 4_503);
+        assert_eq!(sent(&a), vec![s(&[0x10, 1, 0x00, 0x1C, 0x00, 0x00, 0x5A])]);
+        run(&mut e, &script_sw(mouse_script(), 0x0C), 10 + 4_503);
         let a = input(
             &mut e,
             LONG_C,
-            &l(&[0x11, 1, 6, 0x1B, 34, 4, 0, 0]),
+            &l(&[0x11, 1, 6, 0x1C, 34, 4, 0, 0]),
             10 + 4_504,
         );
         assert!(
@@ -2540,7 +2580,7 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         assert_eq!(a, vec![Action::Connected(gk.clone())]);
         assert_eq!(
             sent(&e.on_grant(&grant(3, &gk, Trigger::Connected), 4_101)),
-            vec![ping.clone()]
+            vec![sw(ping.clone(), 0x0C)]
         );
         e.on_tick(4_101 + 4_000);
 
@@ -2558,7 +2598,7 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         assert_eq!(a, vec![Action::Connected(gk.clone())]);
         assert_eq!(
             sent(&e.on_grant(&grant(4, &gk, Trigger::Connected), 8_202)),
-            vec![ping]
+            vec![sw(ping, 0x0D)]
         );
         e.on_tick(8_202 + 4_000);
         let a = input(&mut e, LONG_C, &late, 12_300);
@@ -2568,10 +2608,11 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
     #[test]
     fn late_frames_without_our_software_id_are_not_link_ups() {
         let mut e = receiver_notified();
-        // Battery broadcast (software id 0) and a reply to another program (0x0D).
+        // Battery broadcast (software id 0) and a reply to another program (0xF, as the
+        // other HID++ client on the PRO X dongle, owner capture 2026-11-24).
         for frame in [
             l(&[0x11, 1, 6, 0x00, 40, 4, 0, 0]),
-            l(&[0x11, 1, 0x00, 0x1D, 0x04, 0x02, 0x5A]),
+            l(&[0x11, 1, 0x00, 0x1F, 0x04, 0x02, 0x5A]),
         ] {
             let a = input(&mut e, LONG_C, &frame, 3);
             assert!(a.is_empty(), "{frame:02X?}: {a:?}");

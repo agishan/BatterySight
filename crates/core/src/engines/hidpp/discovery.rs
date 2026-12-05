@@ -224,13 +224,14 @@ impl Request {
         }
     }
 
-    pub(super) fn bytes(self, report_id: u8, index: u8) -> Vec<u8> {
+    /// The frame for this request; `sw_id` stamps a feature request (see [`frame::SW_IDS`]).
+    pub(super) fn bytes(self, report_id: u8, index: u8, sw_id: u8) -> Vec<u8> {
         match self {
             Self::Feature {
                 fi,
                 function,
                 params,
-            } => frame::fap(report_id, index, fi, function, &params),
+            } => frame::fap_as(report_id, index, fi, function, sw_id, &params),
             Self::Register {
                 sub_id,
                 address,
@@ -239,9 +240,12 @@ impl Request {
         }
     }
 
-    pub(super) fn reply(self, bytes: &[u8], from: ReplyAddress) -> Reply<'_> {
+    /// How `bytes` relates to this request sent with `sw_id`.
+    pub(super) fn reply(self, bytes: &[u8], from: ReplyAddress, sw_id: u8) -> Reply<'_> {
         match self {
-            Self::Feature { fi, function, .. } => frame::match_fap(bytes, from, fi, function),
+            Self::Feature { fi, function, .. } => {
+                frame::match_fap_as(bytes, from, fi, function, sw_id)
+            }
             Self::Register {
                 sub_id, address, ..
             } => frame::match_register(bytes, from, sub_id, address),
