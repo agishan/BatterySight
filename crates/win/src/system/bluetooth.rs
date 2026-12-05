@@ -18,8 +18,9 @@ use windows::Win32::Devices::Bluetooth::{
 };
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GETIDLIST_FILTER_NONE, CM_Get_DevNode_PropertyW, CM_Get_Device_ID_List_SizeW,
-    CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_FLAGS, CM_LOCATE_DEVNODE_PHANTOM, CM_Locate_DevNodeW,
-    CR_BUFFER_SMALL, CR_NO_SUCH_DEVNODE, CR_NO_SUCH_VALUE, CR_SUCCESS,
+    CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_FLAGS, CM_LOCATE_DEVNODE_NORMAL,
+    CM_LOCATE_DEVNODE_PHANTOM, CM_Locate_DevNodeW, CR_BUFFER_SMALL, CR_NO_SUCH_DEVNODE,
+    CR_NO_SUCH_VALUE, CR_SUCCESS,
 };
 use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_FriendlyName, DEVPKEY_Device_HardwareIds, DEVPKEY_Device_MatchingDeviceId,
@@ -107,8 +108,38 @@ struct Node {
     name: Option<String>,
     kind: Option<DeviceKind>,
     connected: bool,
+    /// Whether the devnode is in the device tree now, not only a phantom left in the cache
+    /// (an earlier pairing, say), whose battery value is frozen at its last report.
+    present: bool,
     level: Option<u8>,
     has_property: bool,
+}
+
+/// A cached battery value and whether its devnode is present.
+#[derive(Clone, Copy)]
+struct Cached {
+    present: bool,
+    value: u8,
+}
+
+/// Folds `new` into `slot`: a present node's value beats a phantom's, which is frozen and
+/// would otherwise mask every later reading; between nodes of the same presence, which
+/// have no timestamps to break the tie, the lower value wins.
+fn merge_level(slot: &mut Option<Cached>, new: Cached) {
+    *slot = Some(match *slot {
+        Some(old) if old.present != new.present => {
+            if new.present {
+                new
+            } else {
+                old
+            }
+        }
+        Some(old) => Cached {
+            present: new.present,
+            value: old.value.min(new.value),
+        },
+        None => new,
+    });
 }
 
 /// Top-level collections found on HID devnodes of one container, from cached PnP ids.
@@ -144,9 +175,9 @@ struct Group {
     classic: bool,
     le: bool,
     hands_free: bool,
-    hfp_level: Option<u8>,
-    le_level: Option<u8>,
-    other_level: Option<u8>,
+    hfp_level: Option<Cached>,
+    le_level: Option<Cached>,
+    other_level: Option<Cached>,
     has_property: bool,
     hid: HidUsages,
 }
@@ -184,8 +215,13 @@ impl Group {
             NodeRole::Other => &mut self.other_level,
         };
         if let Some(value) = node.level {
-            // Conflicting cached nodes of the same rank have no timestamps to break a tie.
-            *level = Some(level.map_or(value, |previous| previous.min(value)));
+            merge_level(
+                level,
+                Cached {
+                    present: node.present,
+                    value,
+                },
+            );
         }
     }
 
@@ -201,7 +237,7 @@ impl Group {
         Observation {
             container,
             connected: self.classic || le_connected,
-            level: level.or(self.other_level),
+            level: level.or(self.other_level).map(|cached| cached.value),
             // Class of Device first (Classic), then the HID collections BLE peers lack it for.
             kind: self
                 .class
@@ -334,10 +370,14 @@ fn read_groups(metadata_only: bool) -> Result<BTreeMap<ContainerId, Group>> {
         .take_while(|id| id.len() > 1)
     {
         let Some(role) = node_role(id) else { continue };
-        // PHANTOM includes installed but absent nodes, for cached metadata. It does not
-        // request a device start or re-enumeration.
-        let Some(node) = locate(id, CM_LOCATE_DEVNODE_PHANTOM)? else {
-            continue;
+        // NORMAL finds only nodes in the device tree now; PHANTOM also finds installed but
+        // absent ones, for cached metadata. Neither requests a device start or re-enumeration.
+        let (node, present) = match locate(id, CM_LOCATE_DEVNODE_NORMAL)? {
+            Some(node) => (node, true),
+            None => match locate(id, CM_LOCATE_DEVNODE_PHANTOM)? {
+                Some(node) => (node, false),
+                None => continue,
+            },
         };
         let Some(container) = node_container(node)? else {
             continue;
@@ -347,6 +387,7 @@ fn read_groups(metadata_only: bool) -> Result<BTreeMap<ContainerId, Group>> {
             container,
             role,
             name,
+            present,
             ..Node::default()
         };
         if metadata_only {
@@ -845,6 +886,46 @@ mod tests {
         assert!(nodes[0].connected);
         assert_eq!(nodes[0].level, Some(75));
         assert!(!classic(false, Some(75))[0].connected);
+    }
+
+    #[test]
+    fn a_phantom_hands_free_node_does_not_mask_the_present_one() {
+        // A re-paired headset: the old pairing's HFP node lingers as a phantom in the same
+        // container, frozen at the level it last reported.
+        let hfp = |present, level| Node {
+            container: ID,
+            role: NodeRole::HandsFree,
+            present,
+            level: Some(level),
+            ..Node::default()
+        };
+        let peer = || Node {
+            container: ID,
+            role: NodeRole::ClassicPeer,
+            connected: true,
+            present: true,
+            ..Node::default()
+        };
+        // Either enumeration order.
+        assert_eq!(
+            group_nodes([peer(), hfp(false, 10), hfp(true, 90)])[0].level,
+            Some(90)
+        );
+        assert_eq!(
+            group_nodes([peer(), hfp(true, 90), hfp(false, 10)])[0].level,
+            Some(90)
+        );
+        // A phantom still gives a level when nothing present has one.
+        assert_eq!(group_nodes([peer(), hfp(false, 10)])[0].level, Some(10));
+        // Nodes of the same presence still resolve to the lower value.
+        assert_eq!(
+            group_nodes([peer(), hfp(true, 90), hfp(true, 40)])[0].level,
+            Some(40)
+        );
+        assert_eq!(
+            group_nodes([peer(), hfp(false, 30), hfp(false, 10)])[0].level,
+            Some(10)
+        );
     }
 
     #[test]
