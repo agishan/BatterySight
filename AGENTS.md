@@ -26,7 +26,9 @@
 
 ## Releases (maintainer)
 
-1. Bump `version` in the root `Cargo.toml` (`[workspace.package]`), run `cargo build` so `Cargo.lock` picks it up, and commit both to `main`.
-2. Tag `vX.Y.Z` (a `-` suffix, such as `v1.2.0-rc.1`, makes a prerelease) and push the tag.
+`main` takes changes only through pull requests, squash-merged, with the `check` and `policy` checks passing; a direct push is rejected.
+
+1. On a branch from `main`, bump `version` in the root `Cargo.toml` (`[workspace.package]`) and run `cargo build` so `Cargo.lock` picks it up. Open a PR titled `release: X.Y.Z` with both files and squash-merge it once its checks pass.
+2. Pull `main` and tag the release PR's merge commit `vX.Y.Z` (a `-` suffix, such as `v1.2.0-rc.1`, makes a prerelease), then push the tag. Tag only a commit on `main`: a tag push starts the Release workflow whatever it points at.
 3. The Release workflow checks the tag against the version, builds, and opens a draft release with the exe and `checksums.txt`.
 4. Write the notes in the draft and publish it.
