@@ -748,16 +748,20 @@ impl Ui {
         self.notifier.show(&alerts, on, view.as_ref(), self.light);
     }
 
-    /// At startup, once ever: offers to start with Windows ([`should_offer_autostart`]),
-    /// and remembers that it did, whatever the answer.
+    /// At startup, once ever: offers to start with Windows ([`should_offer_autostart`]).
+    /// Remembers that it did, whatever the answer, only once the offer was shown: one the
+    /// notification area refused is made again at the next start.
     fn offer_autostart(&mut self, settings_loaded: bool) {
         if !should_offer_autostart(&self.settings, self.exe.is_some(), settings_loaded) {
+            return;
+        }
+        if !self.notifier.offer_autostart(self.light) {
+            ui_line("autostart offer not shown");
             return;
         }
         self.settings.autostart_offered = true;
         self.save();
         self.offer_pending = true;
-        self.notifier.offer_autostart(self.light);
     }
 
     /// Records the samples `states` give (hidden devices too).

@@ -346,6 +346,8 @@ pub(super) mod tests {
     pub(in crate::ui) struct FakeShell {
         pub(in crate::ui) fail: Vec<String>,
         pub(in crate::ui) refused: Vec<u32>,
+        /// Refuse every balloon, while still taking the icons.
+        pub(in crate::ui) refuse_balloons: bool,
         pub(in crate::ui) next: usize,
         pub(in crate::ui) calls: Vec<(Action, u32, Option<String>)>,
         /// Balloons shown: icon id and text.
@@ -371,7 +373,7 @@ pub(super) mod tests {
         }
 
         fn balloon(&mut self, id: u32, _title: &str, text: &str, tone: Tone) -> bool {
-            if self.refused.contains(&id) {
+            if self.refuse_balloons || self.refused.contains(&id) {
                 return false;
             }
             self.balloons.push((id, text.to_owned()));

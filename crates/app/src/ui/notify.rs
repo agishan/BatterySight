@@ -82,24 +82,35 @@ impl Notifier {
     }
 
     /// Offers to start with Windows, from the temporary icon (drawn as the placeholder).
-    /// The host gets `NIN_BALLOONUSERCLICK` if the user clicks it.
-    pub fn offer_autostart(&mut self, light: bool) {
-        self.post(OFFER, None, None, light);
+    /// The host gets `NIN_BALLOONUSERCLICK` if the user clicks it. Returns whether the
+    /// offer was shown: false when the icon or the balloon was refused, or the icon could
+    /// not be kept.
+    pub fn offer_autostart(&mut self, light: bool) -> bool {
+        self.post(OFFER, None, None, light)
     }
 
-    /// Shows `balloon` ([`show`]) and schedules the temporary icon's removal.
-    fn post(&mut self, balloon: Balloon, on: Option<u32>, view: Option<&DeviceView>, light: bool) {
-        if show(&mut self.temp, &mut self.shell, balloon, on, view, light) {
+    /// Shows `balloon` ([`show`]) and schedules the temporary icon's removal. Returns
+    /// whether the balloon was shown and its icon stays for it.
+    fn post(
+        &mut self,
+        balloon: Balloon,
+        on: Option<u32>,
+        view: Option<&DeviceView>,
+        light: bool,
+    ) -> bool {
+        let posted = show(&mut self.temp, &mut self.shell, balloon, on, view, light);
+        if posted.on_temp {
             // SAFETY: our own window; setting an existing timer id restarts it.
             let timer =
                 unsafe { SetTimer(Some(self.shell.host), NOTIFY_TIMER, TEMP_ICON_MS, None) };
             // Without its timer nothing would remove the icon: the balloon goes with it.
             if timer == 0 {
                 self.remove();
-                return;
+                return false;
             }
         }
         TEMP_SHOWN.store(self.temp.is_some(), Ordering::Relaxed);
+        posted.shown
     }
 
     /// Removes the temporary icon, if any.
@@ -133,8 +144,17 @@ fn text(alerts: &[Alert]) -> String {
     lines.join("\n")
 }
 
+/// What [`show`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Posted {
+    /// Whether the notification area took the balloon.
+    shown: bool,
+    /// Whether the temporary icon is there for it, and so needs its removal scheduled.
+    on_temp: bool,
+}
+
 /// Shows `balloon` from icon `on`, else from the temporary icon (added once, drawn like
-/// `view`). Returns whether the temporary icon carries it.
+/// `view`).
 fn show(
     temp: &mut Option<HICON>,
     shell: &mut impl Shell,
@@ -142,27 +162,36 @@ fn show(
     on: Option<u32>,
     view: Option<&DeviceView>,
     light: bool,
-) -> bool {
+) -> Posted {
     let Balloon { title, text, tone } = balloon;
     if on.is_some_and(|id| shell.balloon(id, title, text, tone)) {
-        return false;
+        return Posted {
+            shown: true,
+            on_temp: false,
+        };
     }
+    let none = Posted {
+        shown: false,
+        on_temp: false,
+    };
     if temp.is_none() {
         let Some(icon) = shell.render(view, light) else {
-            return false;
+            return none;
         };
         let tip = view.map_or(TEMP_TIP, |v| v.tooltip.as_str());
         if !shell.notify(Action::Add, TEMP_ICON_ID, Some((icon, tip))) {
             // The add may have half succeeded (icon added, version refused).
             shell.notify(Action::Delete, TEMP_ICON_ID, None);
             shell.destroy(icon);
-            return false;
+            return none;
         }
         *temp = Some(icon);
     }
     // Refused or not, the icon is removed on schedule.
-    shell.balloon(TEMP_ICON_ID, title, text, tone);
-    true
+    Posted {
+        shown: shell.balloon(TEMP_ICON_ID, title, text, tone),
+        on_temp: true,
+    }
 }
 
 /// Removes the temporary icon from the notification area and destroys it.
@@ -206,14 +235,20 @@ mod tests {
         let mut shell = FakeShell::default();
         let mut temp = None;
         let view = keyed("M", "10%");
-        assert!(!show(
-            &mut temp,
-            &mut shell,
-            warn("M is at 10 %"),
-            Some(2),
-            Some(&view),
-            false
-        ));
+        assert_eq!(
+            show(
+                &mut temp,
+                &mut shell,
+                warn("M is at 10 %"),
+                Some(2),
+                Some(&view),
+                false
+            ),
+            Posted {
+                shown: true,
+                on_temp: false
+            }
+        );
         assert_eq!(shell.balloons, [(2, "M is at 10 %".to_owned())]);
         assert!(shell.calls.is_empty());
         assert!(temp.is_none());
@@ -224,22 +259,16 @@ mod tests {
         let mut shell = FakeShell::default();
         let mut temp = None;
         let view = keyed("M", "10%");
-        assert!(show(
-            &mut temp,
-            &mut shell,
-            warn("first"),
-            None,
-            Some(&view),
-            false
-        ));
-        assert!(show(
-            &mut temp,
-            &mut shell,
-            warn("second"),
-            None,
-            Some(&view),
-            false
-        ));
+        for text in ["first", "second"] {
+            let posted = show(&mut temp, &mut shell, warn(text), None, Some(&view), false);
+            assert_eq!(
+                posted,
+                Posted {
+                    shown: true,
+                    on_temp: true
+                }
+            );
+        }
         assert_eq!(
             shell.calls,
             [(Action::Add, TEMP_ICON_ID, Some("M — 10%".to_owned()))]
@@ -262,7 +291,7 @@ mod tests {
     fn the_autostart_offer_is_an_info_balloon_from_the_temporary_icon() {
         let mut shell = FakeShell::default();
         let mut temp = None;
-        assert!(show(&mut temp, &mut shell, OFFER, None, None, false));
+        assert!(show(&mut temp, &mut shell, OFFER, None, None, false).shown);
         assert_eq!(
             shell.calls,
             [(Action::Add, TEMP_ICON_ID, Some(TEMP_TIP.to_owned()))]
@@ -275,20 +304,44 @@ mod tests {
     }
 
     #[test]
+    fn an_offer_the_notification_area_refuses_is_not_shown() {
+        // The icon refused: nothing shown, nothing to remove later.
+        let mut shell = FakeShell {
+            refused: vec![TEMP_ICON_ID],
+            ..FakeShell::default()
+        };
+        let mut temp = None;
+        assert_eq!(
+            show(&mut temp, &mut shell, OFFER, None, None, false),
+            Posted {
+                shown: false,
+                on_temp: false
+            }
+        );
+        // The icon added but its balloon refused: not shown, the icon still to remove.
+        let mut shell = FakeShell {
+            refuse_balloons: true,
+            ..FakeShell::default()
+        };
+        let mut temp = None;
+        assert_eq!(
+            show(&mut temp, &mut shell, OFFER, None, None, false),
+            Posted {
+                shown: false,
+                on_temp: true
+            }
+        );
+        assert!(temp.is_some());
+    }
+
+    #[test]
     fn refused_device_icon_falls_back_to_the_temporary_icon() {
         let mut shell = FakeShell {
             refused: vec![2],
             ..FakeShell::default()
         };
         let mut temp = None;
-        assert!(show(
-            &mut temp,
-            &mut shell,
-            warn("low"),
-            Some(2),
-            None,
-            false
-        ));
+        assert!(show(&mut temp, &mut shell, warn("low"), Some(2), None, false).on_temp);
         assert_eq!(
             shell.calls,
             [(Action::Add, TEMP_ICON_ID, Some(TEMP_TIP.to_owned()))]
@@ -303,7 +356,8 @@ mod tests {
             ..FakeShell::default()
         };
         let mut temp = None;
-        assert!(!show(&mut temp, &mut shell, warn("low"), None, None, false));
+        let posted = show(&mut temp, &mut shell, warn("low"), None, None, false);
+        assert!(!posted.shown && !posted.on_temp);
         // A half-done add (icon added, version refused) is deleted too.
         assert_eq!(
             shell.calls,
