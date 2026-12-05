@@ -831,6 +831,7 @@ impl Device {
     /// Hands `input` to the hub, runs its sends and publishes a changed snapshot.
     fn feed(&mut self, input: HubInput, now: Ms) {
         let mut changed = false;
+        let mut not_sent = Vec::new();
         for output in self.hub.handle(input, now) {
             match output {
                 HubOutput::Send {
@@ -858,7 +859,9 @@ impl Device {
                         ),
                         (_, None, _) => unreachable!("admitted feature requests have a deadline"),
                     };
-                    if started && let Some(trace) = &mut self.trace {
+                    if !started {
+                        not_sent.push(HubInput::WriteNotSent { collection, bytes });
+                    } else if let Some(trace) = &mut self.trace {
                         trace.record(direction, collection, &bytes);
                     }
                 }
@@ -878,6 +881,10 @@ impl Device {
                     }
                 }
             }
+        }
+        // The engine learns which of its writes never went out.
+        for input in not_sent {
+            self.feed(input, now);
         }
         if changed {
             self.publish();

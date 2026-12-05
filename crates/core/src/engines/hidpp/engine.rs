@@ -114,9 +114,12 @@ struct InFlight {
     request: Request,
     /// The software id the request went out with: only a reply carrying it is its answer.
     sw_id: u8,
-    /// A feature request, and the first to carry `sw_id` to its index: should the hub
-    /// refuse it, the id was never sent there.
+    /// A feature request, and the first to carry `sw_id` to its index: should it not go
+    /// out, the id was never sent there.
     first_sw_id_use: bool,
+    /// The hub refused it or the transport could not start it: it answers no reply, and
+    /// timing out it gives up nothing.
+    unsent: bool,
     deadline: Ms,
 }
 
@@ -398,6 +401,7 @@ impl HidppEngine {
                 request,
                 sw_id,
                 first_sw_id_use,
+                unsent: false,
                 deadline,
             },
         );
@@ -412,8 +416,10 @@ impl HidppEngine {
     /// next software id another program has not been seen using, so its reply, should it
     /// still come, answers none of them. With every other id taken, simply the next one.
     /// A register request's reply cannot pass for a feature reply: no new id for it.
+    /// A request that never went out has no late reply: its id stays, and so does the
+    /// record of the last one given up.
     fn give_up_request(&mut self, index: u8, dropped: &InFlight) {
-        if !matches!(dropped.request, Request::Feature { .. }) {
+        if dropped.unsent || !matches!(dropped.request, Request::Feature { .. }) {
             return;
         }
         self.abandoned_ids.insert(index, dropped.sw_id);
@@ -993,6 +999,10 @@ impl Engine for HidppEngine {
         let mut actions = Vec::new();
         // Replies may come on either collection of the group.
         let answer = self.in_flight.iter().find_map(|(&index, f)| {
+            // A request that never went out answers nothing.
+            if f.unsent {
+                return None;
+            }
             let from = if self.is_direct(index) {
                 ReplyAddress::Direct
             } else {
@@ -1018,15 +1028,19 @@ impl Engine for HidppEngine {
         actions
     }
 
-    fn on_write_refused(&mut self, _collection: CollectionId, bytes: &[u8]) {
+    fn on_write_not_sent(&mut self, _collection: CollectionId, bytes: &[u8]) {
         let Some(&index) = bytes.get(1) else {
             return;
         };
         let Some(f) = self.in_flight.get_mut(&index) else {
             return;
         };
+        if f.request.bytes(self.report_id, index, f.sw_id) != bytes {
+            return;
+        }
+        f.unsent = true;
         // The id never went out with it: a reply carrying it is not a late one of ours.
-        if f.first_sw_id_use && f.request.bytes(self.report_id, index, f.sw_id) == bytes {
+        if f.first_sw_id_use {
             f.first_sw_id_use = false;
             if let Some(ids) = self.sent_ids.get_mut(&index) {
                 *ids &= !(1 << f.sw_id);
@@ -2236,11 +2250,44 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         let ping = sw(headset_ping(), 0x0C);
         assert_eq!(sent(&a), vec![ping.clone()]);
         assert!(e.sent(DIRECT, 0x0C));
-        e.on_write_refused(LONG_C, &ping);
+        e.on_write_not_sent(LONG_C, &ping);
         assert!(!e.sent(DIRECT, 0x0C), "0xC never went out");
         // 0xB did go out (the first ping and lookup): another refusal does not unsend it.
-        e.on_write_refused(LONG_C, &headset_ping());
+        e.on_write_not_sent(LONG_C, &headset_ping());
         assert!(e.sent(DIRECT, SW_ID));
+    }
+
+    #[test]
+    fn an_unsent_request_neither_answers_nor_gives_up_its_id() {
+        let mut e = headset_stalled();
+        // Another program uses 0xD and 0xE here.
+        for f in [
+            l(&[0x11, 0xFF, 0x00, 0x1D, 0x04, 0x02, 0x00]),
+            l(&[0x11, 0xFF, 0x00, 0x1E, 0x04, 0x02, 0x00]),
+        ] {
+            assert!(input(&mut e, LONG_C, &f, 2).is_empty());
+        }
+        // The 0xB lookup is given up (its late reply may still come): 0xC is next.
+        e.on_tick(4_001);
+        e.on_tick(6_001);
+        let gk = e.group_key();
+        let a = e.on_grant(&grant_at(6, &gk, Trigger::Rediscovery, 6_001), 6_001);
+        let ping = sw(headset_ping(), 0x0C);
+        assert_eq!(sent(&a), vec![ping.clone()]);
+        // The 0xC ping never goes out.
+        e.on_write_not_sent(LONG_C, &ping);
+        // A reply with its id answers nothing.
+        let reply = l(&[0x11, 0xFF, 0x00, 0x1C, 0x04, 0x02, 0x5A]);
+        assert!(input(&mut e, LONG_C, &reply, 6_002).is_empty());
+        assert!(e.in_flight.contains_key(&DIRECT));
+        // It times out, discovery is retried, and the late 0xB reply turns up meanwhile.
+        e.on_tick(6_001 + 4_000);
+        let late = l(&[0x11, 0xFF, 0x00, 0x0B, 0x05]);
+        assert!(input(&mut e, LONG_C, &late, 15_000).is_empty());
+        e.on_tick(20_001);
+        let a = e.on_grant(&grant_at(7, &gk, Trigger::Rediscovery, 20_001), 20_001);
+        // Still 0xC: 0xB stays the given-up id, whatever happened to the unsent ping.
+        assert_eq!(sent(&a), vec![ping]);
     }
 
     #[test]

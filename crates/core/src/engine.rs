@@ -291,9 +291,10 @@ pub trait Engine {
     ) -> Vec<Action> {
         Vec::new()
     }
-    /// The hub refused `bytes`, a write this engine proposed on `collection`: it never
-    /// went out. The request it answers stays the engine's to time out.
-    fn on_write_refused(&mut self, _collection: CollectionId, _bytes: &[u8]) {}
+    /// `bytes`, a write this engine proposed on `collection`, never went out: the hub
+    /// refused it or the transport could not start it. The request it carries stays the
+    /// engine's to time out.
+    fn on_write_not_sent(&mut self, _collection: CollectionId, _bytes: &[u8]) {}
     fn on_tick(&mut self, now: Ms) -> Vec<Action>;
     /// When `on_tick` next needs to run, if ever.
     fn next_deadline(&self) -> Option<Ms>;
