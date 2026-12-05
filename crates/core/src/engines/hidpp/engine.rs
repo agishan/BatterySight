@@ -34,9 +34,9 @@ use super::battery::{self, Reading};
 use super::curves::{self, ChargeTrack, VoltageCurve};
 use super::discovery::{
     self, Decoder, ERR_CONNECT_FAIL, ERR_RESOURCE_ERROR, ERR_UNKNOWN_DEVICE, Found,
-    IdentityFeatures, Next, REG_BATTERY_CHARGE, REG_BATTERY_STATUS, Request, Step,
+    IdentityFeatures, Next, PING_MARK, REG_BATTERY_CHARGE, REG_BATTERY_STATUS, Request, Step,
 };
-use super::frame::{self, FIRST_REGISTER_SUB_ID, LONG, Reply, ReplyAddress, SHORT, SW_ID};
+use super::frame::{self, LONG, Reply, ReplyAddress, SHORT, SW_ID};
 
 pub(crate) const COMMAND_ROLE: CollectionRole = discovery::COMMAND;
 
@@ -58,6 +58,9 @@ pub const ACTIVITY_GAP_MS: Ms = 300_000;
 /// not the 0x0005 lookup that followed, while another HID++ client set it up, and broadcast
 /// its battery 1 to 13 s later (owner capture 2026-11-24).
 const REDISCOVERY_DELAYS_MS: [Ms; REDISCOVERIES as usize] = [2_000, 10_000, 60_000];
+
+/// How many given-up discovery lookups a receiver slot remembers for a late reply.
+const ABANDONED_LOOKUPS: usize = 4;
 
 const LOGITECH: u16 = 0x046D;
 
@@ -182,6 +185,14 @@ pub struct HidppEngine {
     /// The software id of the last feature request given up on each index: its late reply
     /// may still come, so the index's next id is never it.
     abandoned_ids: BTreeMap<u8, u8>,
+    /// The software ids of the pings given up on each index (bit `n` for id `n`): only a
+    /// ping reply carrying one is a slot's late reply. A set, as the reply to an earlier
+    /// ping may come after a later one was given up too; at most the four ids of ours.
+    abandoned_pings: BTreeMap<u8, u16>,
+    /// The discovery lookups given up on each receiver slot after its ping was answered,
+    /// with their software ids, the latest [`ABANDONED_LOOKUPS`]: a reply matching one
+    /// exactly (feature index, function and id) is the slot's late reply too.
+    abandoned_lookups: BTreeMap<u8, Vec<(Request, u8)>>,
     /// Indices whose link came up while unknown: discovered on the next group grant.
     pending: BTreeSet<u8>,
     /// Slots whose one late-reply rediscovery is used up; re-armed by a 0x41 for
@@ -288,6 +299,8 @@ impl HidppEngine {
             sent_ids: BTreeMap::new(),
             foreign_ids: BTreeMap::new(),
             abandoned_ids: BTreeMap::new(),
+            abandoned_pings: BTreeMap::new(),
+            abandoned_lookups: BTreeMap::new(),
             pending: BTreeSet::new(),
             late_used: BTreeSet::new(),
             wpids: BTreeMap::new(),
@@ -423,6 +436,19 @@ impl HidppEngine {
             return;
         }
         self.abandoned_ids.insert(index, dropped.sw_id);
+        match dropped.conversation.step {
+            Step::Ping => *self.abandoned_pings.entry(index).or_default() |= 1 << dropped.sw_id,
+            // A lookup comes only after the slot answered its ping.
+            Step::Read => {}
+            _ if self.receiver && RECEIVER_SLOTS.contains(&index) => {
+                let lookups = self.abandoned_lookups.entry(index).or_default();
+                if lookups.len() == ABANDONED_LOOKUPS {
+                    lookups.remove(0);
+                }
+                lookups.push((dropped.request, dropped.sw_id));
+            }
+            _ => {}
+        }
         let current = self.sw_id(index);
         let next = self.next_free(index, current).unwrap_or_else(|| {
             // Every other id is taken: the next one that was not just given up.
@@ -784,12 +810,7 @@ impl HidppEngine {
             self.forget(index, actions);
             return;
         }
-        // A feature reply carrying a software id we sent the slot, with nothing in flight.
-        if self.receiver
-            && RECEIVER_SLOTS.contains(&index)
-            && sub < FIRST_REGISTER_SUB_ID
-            && self.sent(index, address & 0x0F)
-        {
+        if self.receiver && RECEIVER_SLOTS.contains(&index) && self.answers_given_up(index, frame) {
             self.late_reply(index, actions);
         }
         // A direct device may report as index 0x00 instead of 0xFF.
@@ -872,6 +893,31 @@ impl HidppEngine {
     /// timeout: the device is there and awake. If the slot is still unknown,
     /// discover it as on a link-up (an already linked device sends no 0x41) —
     /// once: a device that keeps answering too late is not pinged forever.
+    /// Whether `frame` from receiver slot `index` answers a request the slot gave up: a ping
+    /// reply (root feature, function 1, our mark echoed) with the id of one of its given-up
+    /// pings, or a successful reply matching one of its given-up lookups exactly.
+    fn answers_given_up(&self, index: u8, frame: &[u8]) -> bool {
+        let &[_, _, sub, address, ..] = frame else {
+            return false;
+        };
+        let ping = sub == 0x00
+            && address >> 4 == 1
+            && frame.get(6) == Some(&PING_MARK)
+            && self
+                .abandoned_pings
+                .get(&index)
+                .is_some_and(|ids| ids & 1 << (address & 0x0F) != 0);
+        ping || self.abandoned_lookups.get(&index).is_some_and(|lookups| {
+            lookups.iter().any(|&(request, sw_id)| {
+                // An error answer says the device cannot be reached: no sign of life.
+                matches!(
+                    request.reply(frame, ReplyAddress::Exact(index), sw_id),
+                    Reply::Ok(_)
+                )
+            })
+        })
+    }
+
     fn late_reply(&mut self, index: u8, actions: &mut Vec<Action>) {
         if self.devices.contains_key(&index)
             || self.pending.contains(&index)
@@ -2905,8 +2951,8 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         );
         e.on_tick(4_101 + 4_000);
 
-        // Its ping timed out too: a second late reply asks nothing more.
-        let a = input(&mut e, LONG_C, &late, 8_200);
+        // Its 0xC ping timed out too: a second late reply asks nothing more.
+        let a = input(&mut e, LONG_C, &sw(late.clone(), 0x0C), 8_200);
         assert!(a.is_empty(), "{a:?}");
 
         // A real 0x41 for the slot re-arms it.
@@ -2922,7 +2968,103 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
             vec![sw(ping, 0x0D)]
         );
         e.on_tick(8_202 + 4_000);
-        let a = input(&mut e, LONG_C, &late, 12_300);
+        let a = input(&mut e, LONG_C, &sw(late, 0x0D), 12_300);
+        assert_eq!(a, vec![Action::Connected(gk)]);
+    }
+
+    #[test]
+    fn an_earlier_given_up_pings_reply_is_a_link_up_too() {
+        let mut e = receiver_notified();
+        let gk = e.group_key();
+        let link = [0x10, 0x01, 0x41, 0x04, 0x00, 0x93, 0x40];
+        let ping = s(&[0x10, 1, 0x00, 0x1B, 0x00, 0x00, 0x5A]);
+        // Slot 1 is pinged with 0xB, the ping is given up; its link comes up again and
+        // the 0xC ping is given up too.
+        input(&mut e, SHORT_C, &link, 3);
+        assert_eq!(
+            sent(&e.on_grant(&grant(2, &gk, Trigger::Connected), 10)),
+            vec![ping.clone()]
+        );
+        e.on_tick(10 + 4_000);
+        assert_eq!(
+            input(&mut e, SHORT_C, &link, 4_011),
+            vec![Action::Connected(gk.clone())]
+        );
+        assert_eq!(
+            sent(&e.on_grant(&grant(3, &gk, Trigger::Connected), 4_012)),
+            vec![sw(ping, 0x0C)]
+        );
+        e.on_tick(4_012 + 4_000);
+        // Only the first ping's reply comes, late: the slot is rediscovered.
+        let late = l(&[0x11, 1, 0x00, 0x1B, 0x04, 0x02, 0x5A]);
+        let a = input(&mut e, LONG_C, &late, 8_100);
+        assert_eq!(a, vec![Action::Connected(gk)]);
+    }
+
+    #[test]
+    fn a_given_up_lookups_late_reply_is_a_link_up() {
+        let mut e = receiver_notified();
+        let gk = e.group_key();
+        input(
+            &mut e,
+            SHORT_C,
+            &[0x10, 0x01, 0x41, 0x04, 0x00, 0x93, 0x40],
+            3,
+        );
+        e.on_grant(&grant(2, &gk, Trigger::Connected), 10);
+        // The ping is answered; the 0x0005 lookup that follows is not, and is given up.
+        let a = input(
+            &mut e,
+            LONG_C,
+            &l(&[0x11, 1, 0x00, 0x1B, 0x04, 0x02, 0x5A]),
+            11,
+        );
+        assert_eq!(sent(&a), vec![s(&[0x10, 1, 0x00, 0x0B, 0x00, 0x05])]);
+        e.on_tick(11 + 4_000);
+        // A reply to another function, with another id or at another feature index is not
+        // the lookup's; an error answer to it (HID++ 1.0 unknown device, HID++ 2.0 error)
+        // says the device cannot be reached.
+        for frame in [
+            l(&[0x11, 1, 0x00, 0x1B, 0x04, 0x02, 0x00]),
+            l(&[0x11, 1, 0x00, 0x0C, 0x03]),
+            l(&[0x11, 1, 0x05, 0x0B, 0x03]),
+            s(&[0x10, 1, 0x8F, 0x00, 0x0B, 0x08]),
+            l(&[0x11, 1, 0xFF, 0x00, 0x0B, 0x05]),
+        ] {
+            let a = input(&mut e, LONG_C, &frame, 4_100);
+            assert!(a.is_empty(), "{frame:02X?}: {a:?}");
+        }
+        // The lookup's own reply, late: the slot is rediscovered.
+        let a = input(&mut e, LONG_C, &l(&[0x11, 1, 0x00, 0x0B, 0x03]), 4_101);
+        assert_eq!(a, vec![Action::Connected(gk)]);
+    }
+
+    #[test]
+    fn only_the_given_up_pings_reply_is_a_link_up() {
+        let mut e = receiver_notified();
+        let gk = e.group_key();
+        input(
+            &mut e,
+            SHORT_C,
+            &[0x10, 0x01, 0x41, 0x04, 0x00, 0x93, 0x40],
+            3,
+        );
+        // Slot 1 is pinged with 0xB and the ping is given up.
+        e.on_grant(&grant(2, &gk, Trigger::Connected), 10);
+        e.on_tick(10 + 4_000);
+        // A feature reply with 0xB that is no ping reply, a ping reply without our mark and
+        // one with 0xC, never sent as a ping: none is the ping's late reply.
+        for frame in [
+            l(&[0x11, 1, 0x05, 0x1B, 0x2A]),
+            l(&[0x11, 1, 0x00, 0x1B, 0x04, 0x02, 0x00]),
+            l(&[0x11, 1, 0x00, 0x1C, 0x04, 0x02, 0x5A]),
+        ] {
+            let a = input(&mut e, LONG_C, &frame, 4_100);
+            assert!(a.is_empty(), "{frame:02X?}: {a:?}");
+        }
+        // The ping's own reply is.
+        let late = l(&[0x11, 1, 0x00, 0x1B, 0x04, 0x02, 0x5A]);
+        let a = input(&mut e, LONG_C, &late, 4_101);
         assert_eq!(a, vec![Action::Connected(gk)]);
     }
 

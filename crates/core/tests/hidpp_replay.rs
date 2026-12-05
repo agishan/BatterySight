@@ -373,6 +373,28 @@ fn c547_late_ping_reply() {
     check(&hub, name, &c547_mouse());
 }
 
+#[test]
+fn c547_late_lookup_reply() {
+    let name = "c547-late-lookup-reply.txt";
+    let hub = replay(
+        name,
+        include_str!("fixtures/hidpp/c547-late-lookup-reply.txt"),
+        receiver(),
+    );
+    check(&hub, name, &c547_mouse());
+}
+
+#[test]
+fn c547_late_ping_reply_ignores_other_reports() {
+    let name = "c547-late-ping-reply-filtered.txt";
+    let hub = replay(
+        name,
+        include_str!("fixtures/hidpp/c547-late-ping-reply-filtered.txt"),
+        receiver(),
+    );
+    check(&hub, name, &c547_mouse());
+}
+
 /// The Superlight of the owner captures, named by its catalog entry (wireless PID 0x4093 from
 /// the receiver's 0x41); it calls itself "PRO X Wireless". Its unit id is a synthetic one.
 fn superlight(level: u8, presence: Presence) -> Expect {

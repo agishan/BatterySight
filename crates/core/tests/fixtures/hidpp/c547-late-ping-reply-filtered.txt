@@ -1,0 +1,56 @@
+# LIGHTSPEED receiver 046D:C547 ("USB Receiver") with a linked but idle PRO X
+# Superlight on slot 1 whose ping reply arrives after the 4 s device timeout,
+# as in c547-late-ping-reply.txt, with reports before it that are not that
+# reply. Only a ping reply (root feature, function 1, mark 0x5A echoed) with
+# the software id of a ping the slot gave up rediscovers it: a feature reply
+# with that id, a ping reply without the mark and a ping reply with another id
+# of ours do not. The 0xC ping reply also shows another program using 0xC with
+# the slot, so the rediscovery that follows moves on to 0xD.
+#
+# Synthetic transcript built on c547-late-ping-reply.txt (same frames otherwise).
+#
+# Format: `out <short|long> <hex>` is a frame BatterySight writes, `in` one it
+# reads, `@t+<ms>` lets time pass and ticks the hub; frames shorter than their
+# role (7 / 20 bytes) are zero-padded. The `out` lines after an input are the
+# writes that input causes. Each `in` advances the clock by 1 ms.
+# Group arrival: read the receiver's notification flags.
+out short 10 FF 81 00 00 00 00
+in  short 10 FF 81 00 00 01 00
+# Ask the receiver to report every paired slot; it acknowledges.
+out short 10 FF 80 02 02 00 00
+in  short 10 FF 80 02 00 00 00
+# Slot 1 linked -> Connected grant on the receiver -> ping slot 1 (4 s timeout).
+in  short 10 01 41 04 00 93 40
+out short 10 01 00 1B 00 00 5A
+# 4.5 s pass: the ping timed out and was dropped, no write.
+@t+4500
+# Not the ping's late reply, no write: a feature reply carrying 0xB, a ping
+# reply without our mark, and a ping reply carrying 0xC, never sent as a ping
+# (another program's: 0xC is now taken with slot 1).
+in  long  11 01 05 1B 2A
+in  long  11 01 00 1B 04 02 00
+in  long  11 01 00 1C 04 02 5A
+# The late reply to the 0xB ping: a sign of life from an unregistered slot ->
+# Connected grant on the receiver -> ping slot 1 again, with 0xD: 0xB was
+# given up and 0xC is another program's.
+in  long  11 01 00 1B 04 02 5A
+out short 10 01 00 1D 00 00 5A
+# Now awake, it answers at once and is discovered.
+in  long  11 01 00 1D 04 02 5A
+out short 10 01 00 0D 00 05 00
+in  long  11 01 00 0D 03
+out short 10 01 00 0D 00 03 00
+in  long  11 01 00 0D 02
+out short 10 01 00 0D 10 04 00
+in  long  11 01 00 0D 06
+out short 10 01 03 0D 00 00 00
+in  long  11 01 03 0D 10
+out short 10 01 03 1D 00 00 00
+in  long  11 01 03 1D 50 52 4F 20 58 20 53 75 70 65 72 6C 69 67 68 74
+out short 10 01 03 2D 00 00 00
+in  long  11 01 03 2D 03
+out short 10 01 02 0D 00 00 00
+in  long  11 01 02 0D 00 1A 2B 3C 4D
+out short 10 01 06 1D 00 00 00
+# 0x1004 fn 1: 80 %, discharging -> registered.
+in  long  11 01 06 1D 50 04 00 00

@@ -1,0 +1,52 @@
+# LIGHTSPEED receiver 046D:C547 ("USB Receiver") with a linked but idle PRO X
+# Superlight on slot 1 that answers its slot ping but not the 0x0005 lookup
+# after it in time. The lookup's answer comes after the 4 s timeout, with the
+# slot idle: it matches the given-up lookup exactly (root feature, function 0,
+# software id 0xB), so it is taken as a sign of life and the slot is discovered
+# again. An already linked mouse sends no other 0x41 to do it.
+#
+# Synthetic transcript built on c547-late-ping-reply.txt (same frames
+# otherwise). The mouse's feature indexes, name and unit id are the synthetic
+# ones of receiver_mouse_discovery.txt.
+#
+# Format: `out <short|long> <hex>` is a frame BatterySight writes, `in` one it
+# reads, `@t+<ms>` lets time pass and ticks the hub; frames shorter than their
+# role (7 / 20 bytes) are zero-padded. The `out` lines after an input are the
+# writes that input causes. Each `in` advances the clock by 1 ms.
+
+# Group arrival: read the receiver's notification flags.
+out short 10 FF 81 00 00 00 00
+in  short 10 FF 81 00 00 01 00
+# Ask the receiver to report every paired slot; it acknowledges.
+out short 10 FF 80 02 02 00 00
+in  short 10 FF 80 02 00 00 00
+# Slot 1 linked -> Connected grant on the receiver -> ping slot 1; it answers.
+in  short 10 01 41 04 00 93 40
+out short 10 01 00 1B 00 00 5A
+in  long  11 01 00 1B 04 02 5A
+# Root getFeature 0x0005: no answer within 4 s, dropped, no write.
+out short 10 01 00 0B 00 05 00
+@t+4500
+# The lookup's answer, late -> Connected grant on the receiver -> ping slot 1
+# again, with 0xC: the 0xB lookup was given up.
+in  long  11 01 00 0B 03
+out short 10 01 00 1C 00 00 5A
+# Now awake, it answers at once and is discovered.
+in  long  11 01 00 1C 04 02 5A
+out short 10 01 00 0C 00 05 00
+in  long  11 01 00 0C 03
+out short 10 01 00 0C 00 03 00
+in  long  11 01 00 0C 02
+out short 10 01 00 0C 10 04 00
+in  long  11 01 00 0C 06
+out short 10 01 03 0C 00 00 00
+in  long  11 01 03 0C 10
+out short 10 01 03 1C 00 00 00
+in  long  11 01 03 1C 50 52 4F 20 58 20 53 75 70 65 72 6C 69 67 68 74
+out short 10 01 03 2C 00 00 00
+in  long  11 01 03 2C 03
+out short 10 01 02 0C 00 00 00
+in  long  11 01 02 0C 00 1A 2B 3C 4D
+out short 10 01 06 1C 00 00 00
+# 0x1004 fn 1: 80 %, discharging -> registered.
+in  long  11 01 06 1C 50 04 00 00

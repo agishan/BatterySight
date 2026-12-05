@@ -41,7 +41,7 @@ pub(super) const ERR_UNKNOWN_DEVICE: u8 = 0x08;
 pub(super) const ERR_RESOURCE_ERROR: u8 = 0x09;
 
 /// Echoed by a ping reply. Source: Solaar `base.py` `ping()`.
-const PING_MARK: u8 = 0x5A;
+pub(super) const PING_MARK: u8 = 0x5A;
 
 /// HID++ 2.0 features looked up through Root (index 0) getFeature, in this
 /// order: device name and type, firmware info (unit id), then battery
