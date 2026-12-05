@@ -160,9 +160,12 @@ pub struct HidppEngine {
     no_in_use_push: bool,
     devices: BTreeMap<u8, Device>,
     in_flight: BTreeMap<u8, InFlight>,
-    /// Software id of the next feature request; moves on whenever a request is given up
-    /// ([`frame::next_sw_id`]), so its late reply is not taken for a later request's.
-    sw_id: u8,
+    /// Software id of the next feature request per index ([`SW_ID`] when absent); an
+    /// index's moves on whenever a request to it is given up ([`frame::next_sw_id`]), so
+    /// its late reply is not taken for a later request's. Replies are matched per index,
+    /// so timeouts on other slots never cycle an index back to an id it gave up. Kept
+    /// across `forget`: a late reply to a forgotten slot still has nothing to answer.
+    sw_ids: BTreeMap<u8, u8>,
     /// Indices whose link came up while unknown: discovered on the next group grant.
     pending: BTreeSet<u8>,
     /// Slots whose one late-reply rediscovery is used up; re-armed by a 0x41 for
@@ -265,7 +268,7 @@ impl HidppEngine {
             no_in_use_push: quirks.is_some_and(|q| q.no_in_use_push),
             devices: BTreeMap::new(),
             in_flight: BTreeMap::new(),
-            sw_id: SW_ID,
+            sw_ids: BTreeMap::new(),
             pending: BTreeSet::new(),
             late_used: BTreeSet::new(),
             wpids: BTreeMap::new(),
@@ -348,13 +351,14 @@ impl HidppEngine {
         }
         if self.in_flight.contains_key(&index) {
             // Replaced unanswered: its reply may still come.
-            self.give_up_request();
+            self.give_up_request(index);
         }
+        let sw_id = self.sw_id(index);
         actions.push(Action::Send {
             grant: c.grant,
             collection: self.out,
             kind: ReportKind::Output,
-            bytes: request.bytes(self.report_id, index, self.sw_id),
+            bytes: request.bytes(self.report_id, index, sw_id),
             deadline: None,
         });
         let deadline = now.saturating_add(Ms::from(self.timeout(index)));
@@ -363,16 +367,22 @@ impl HidppEngine {
             InFlight {
                 conversation: c,
                 request,
-                sw_id: self.sw_id,
+                sw_id,
                 deadline,
             },
         );
     }
 
-    /// A request in flight is dropped unanswered: later requests go out with the next
-    /// software id, so its reply, should it still come, answers none of them.
-    fn give_up_request(&mut self) {
-        self.sw_id = frame::next_sw_id(self.sw_id);
+    /// Software id of the next feature request to `index`.
+    fn sw_id(&self, index: u8) -> u8 {
+        self.sw_ids.get(&index).copied().unwrap_or(SW_ID)
+    }
+
+    /// A request to `index` is dropped unanswered: later requests to it go out with the
+    /// next software id, so its reply, should it still come, answers none of them.
+    fn give_up_request(&mut self, index: u8) {
+        let next = frame::next_sw_id(self.sw_id(index));
+        self.sw_ids.insert(index, next);
     }
 
     /// Pings each idle index in `indices`.
@@ -629,7 +639,7 @@ impl HidppEngine {
     /// The device on `index` is gone (unpaired): drop it so the next link-up rediscovers the index.
     fn forget(&mut self, index: u8, actions: &mut Vec<Action>) {
         if self.in_flight.remove(&index).is_some() {
-            self.give_up_request();
+            self.give_up_request(index);
         }
         self.late_used.remove(&index);
         self.wpids.remove(&index);
@@ -908,7 +918,7 @@ impl Engine for HidppEngine {
             let Some(f) = self.in_flight.remove(&index) else {
                 continue;
             };
-            self.give_up_request();
+            self.give_up_request(index);
             if self.discovering && index == DIRECT {
                 self.unanswered = true;
             }
@@ -2513,8 +2523,46 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
             1,
         );
         assert!(e.on_tick(1_000).is_empty());
-        let pings: Vec<_> = pings.into_iter().map(|p| sw(p, 0x0C)).collect();
         assert_eq!(sent(&e.on_tick(1_001)), pings);
+    }
+
+    #[test]
+    fn a_slot_keeps_its_own_software_ids() {
+        // The receiver's slot report times out: its own id moves on, the slots' do not.
+        let mut e = HidppEngine::new(&receiver_group(), &catalog());
+        let gk = e.group_key();
+        e.on_grant(&grant(1, &gk, Trigger::Arrival), 0);
+        input(
+            &mut e,
+            SHORT_C,
+            &s(&[0x10, 0xFF, 0x81, 0x00, 0x00, 0x01, 0x00]),
+            1,
+        );
+        assert!(e.on_tick(1_000).is_empty());
+        let pings = sent(&e.on_tick(1_001));
+        assert_eq!(pings.len(), 6);
+        assert!(pings.iter().all(|p| p[3] == 0x1B), "{pings:02X?}");
+        // Slots 5 and 6 are empty; 1 to 4 stay silent: four pings given up, as many as
+        // there are ids, so one shared id would be back at slot 1's given-up one.
+        for slot in [5, 6] {
+            input(
+                &mut e,
+                SHORT_C,
+                &s(&[0x10, slot, 0x8F, 0x00, 0x1B, 0x08]),
+                2_000,
+            );
+        }
+        e.on_tick(1_001 + 4_000);
+
+        // Slot 1's late reply is a link-up; its next ping carries 0xC, after its own 0xB.
+        let late = l(&[0x11, 1, 0x00, 0x1B, 0x04, 0x02, 0x5A]);
+        let a = input(&mut e, LONG_C, &late, 5_100);
+        assert_eq!(a, vec![Action::Connected(gk.clone())]);
+        let a = e.on_grant(&grant(2, &gk, Trigger::Connected), 5_101);
+        assert_eq!(sent(&a), vec![s(&[0x10, 1, 0x00, 0x1C, 0x00, 0x00, 0x5A])]);
+        // Another copy of the late reply does not answer it.
+        input(&mut e, LONG_C, &late, 5_102);
+        assert!(e.in_flight.contains_key(&1));
     }
 
     #[test]

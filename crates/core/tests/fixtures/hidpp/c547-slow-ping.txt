@@ -22,38 +22,37 @@ in  short 10 FF 81 00 00 01 00
 # Ask the receiver to report every paired slot.
 out short 10 FF 80 02 02 00 00
 # t = 1001: no answer within 1 s: fall back to pinging every slot (4 s timeout).
-# The write was given up, so from here on requests carry software id 0xC.
 @t+1000
-out short 10 01 00 1C 00 00 5A
-out short 10 02 00 1C 00 00 5A
-out short 10 03 00 1C 00 00 5A
-out short 10 04 00 1C 00 00 5A
-out short 10 05 00 1C 00 00 5A
-out short 10 06 00 1C 00 00 5A
+out short 10 01 00 1B 00 00 5A
+out short 10 02 00 1B 00 00 5A
+out short 10 03 00 1B 00 00 5A
+out short 10 04 00 1B 00 00 5A
+out short 10 05 00 1B 00 00 5A
+out short 10 06 00 1B 00 00 5A
 # Slots 2..6 are empty: error 0x08.
-in  short 10 02 8F 00 1C 08 00
-in  short 10 03 8F 00 1C 08 00
-in  short 10 04 8F 00 1C 08 00
-in  short 10 05 8F 00 1C 08 00
-in  short 10 06 8F 00 1C 08 00
+in  short 10 02 8F 00 1B 08 00
+in  short 10 03 8F 00 1B 08 00
+in  short 10 04 8F 00 1B 08 00
+in  short 10 05 8F 00 1B 08 00
+in  short 10 06 8F 00 1B 08 00
 # t = 2289, 1 288 ms after the ping: still within the device timeout, no write.
 @t+1283
 # Slot 1 finally answers (protocol 4.2): discovery goes on.
-in  long  11 01 00 1C 04 02 5A
-out short 10 01 00 0C 00 05 00
-in  long  11 01 00 0C 03
-out short 10 01 00 0C 00 03 00
-in  long  11 01 00 0C 02
-out short 10 01 00 0C 10 04 00
-in  long  11 01 00 0C 06
-out short 10 01 03 0C 00 00 00
-in  long  11 01 03 0C 10
-out short 10 01 03 1C 00 00 00
-in  long  11 01 03 1C 50 52 4F 20 58 20 53 75 70 65 72 6C 69 67 68 74
-out short 10 01 03 2C 00 00 00
-in  long  11 01 03 2C 03
-out short 10 01 02 0C 00 00 00
-in  long  11 01 02 0C 00 1A 2B 3C 4D
-out short 10 01 06 1C 00 00 00
+in  long  11 01 00 1B 04 02 5A
+out short 10 01 00 0B 00 05 00
+in  long  11 01 00 0B 03
+out short 10 01 00 0B 00 03 00
+in  long  11 01 00 0B 02
+out short 10 01 00 0B 10 04 00
+in  long  11 01 00 0B 06
+out short 10 01 03 0B 00 00 00
+in  long  11 01 03 0B 10
+out short 10 01 03 1B 00 00 00
+in  long  11 01 03 1B 50 52 4F 20 58 20 53 75 70 65 72 6C 69 67 68 74
+out short 10 01 03 2B 00 00 00
+in  long  11 01 03 2B 03
+out short 10 01 02 0B 00 00 00
+in  long  11 01 02 0B 00 1A 2B 3C 4D
+out short 10 01 06 1B 00 00 00
 # 0x1004 fn 1: 80 %, discharging -> registered.
-in  long  11 01 06 1C 50 04 00 00
+in  long  11 01 06 1B 50 04 00 00
