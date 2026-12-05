@@ -7,9 +7,16 @@ updates:
     cooldown:
       default-days: 3
     groups:
-      # windows and windows-core must move together.
       windows:
         patterns: ["windows", "windows-*"]
+    ignore:
+      # Stay on the companion-crate lines used by windows 0.62: #[implement]
+      # and Direct2D require matching COM traits and Vector2 types, respectively.
+      # Upgrade all three together when moving to a new windows version line.
+      - dependency-name: "windows-core"
+        versions: [">= 0.63"]
+      - dependency-name: "windows-numerics"
+        versions: [">= 0.4"]
 
   - package-ecosystem: github-actions
     directory: /
