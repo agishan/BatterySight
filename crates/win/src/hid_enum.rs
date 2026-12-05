@@ -15,7 +15,8 @@ use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GET_DEVICE_INTERFACE_LIST_PRESENT, CM_Get_DevNode_PropertyW,
     CM_Get_Device_Interface_List_SizeW, CM_Get_Device_Interface_ListW,
     CM_Get_Device_Interface_PropertyW, CM_Get_Parent, CM_LOCATE_DEVNODE_NORMAL, CM_Locate_DevNodeW,
-    CM_MapCrToWin32Err, CONFIGRET, CR_BUFFER_SMALL, CR_NO_SUCH_VALUE, CR_SUCCESS,
+    CM_MapCrToWin32Err, CONFIGRET, CR_BUFFER_SMALL, CR_NO_SUCH_DEVNODE, CR_NO_SUCH_VALUE,
+    CR_SUCCESS,
 };
 use windows::Win32::Devices::HumanInterfaceDevice::{
     GUID_DEVINTERFACE_HID, HIDD_ATTRIBUTES, HIDP_BUTTON_CAPS, HIDP_CAPS, HIDP_STATUS_SUCCESS,
@@ -462,7 +463,12 @@ pub(crate) fn node_container(node: u32) -> windows::core::Result<Option<Containe
             0,
         )
     };
-    if matches!(status, CR_NO_SUCH_VALUE | CR_BUFFER_SMALL) {
+    // A node removed since it was located (a device going away mid-scan) has no container
+    // to read; that is not an error that should fail the caller's whole scan.
+    if matches!(
+        status,
+        CR_NO_SUCH_VALUE | CR_BUFFER_SMALL | CR_NO_SUCH_DEVNODE
+    ) {
         return Ok(None);
     }
     cm_result(status)?;

@@ -19,7 +19,7 @@ use windows::Win32::Devices::Bluetooth::{
 use windows::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GETIDLIST_FILTER_NONE, CM_Get_DevNode_PropertyW, CM_Get_Device_ID_List_SizeW,
     CM_Get_Device_ID_ListW, CM_LOCATE_DEVNODE_FLAGS, CM_LOCATE_DEVNODE_PHANTOM, CM_Locate_DevNodeW,
-    CR_BUFFER_SMALL, CR_NO_SUCH_DEVNODE, CR_NO_SUCH_VALUE, CR_SUCCESS,
+    CONFIGRET, CR_BUFFER_SMALL, CR_NO_SUCH_DEVNODE, CR_NO_SUCH_VALUE, CR_SUCCESS,
 };
 use windows::Win32::Devices::Properties::{
     DEVPKEY_Device_FriendlyName, DEVPKEY_Device_HardwareIds, DEVPKEY_Device_MatchingDeviceId,
@@ -433,8 +433,19 @@ fn property(node: u32, key: &DEVPROPKEY, data: &mut [u8]) -> Result<Option<(DEVP
     let buffer = (!data.is_empty()).then_some(data.as_mut_ptr());
     // SAFETY: `buffer` points to `size` writable bytes (or is absent for a size query).
     let status = unsafe { CM_Get_DevNode_PropertyW(node, key, &mut kind, buffer, &mut size, 0) };
+    property_result(status, kind, size)
+}
+
+/// A property read's outcome. An unset property and a node removed since it was located (a
+/// device being unpaired while a scan runs) both read as no value, so one node going away
+/// does not fail the scan of every other device.
+fn property_result(
+    status: CONFIGRET,
+    kind: DEVPROPTYPE,
+    size: u32,
+) -> Result<Option<(DEVPROPTYPE, u32)>> {
     match status {
-        CR_NO_SUCH_VALUE => Ok(None),
+        CR_NO_SUCH_VALUE | CR_NO_SUCH_DEVNODE => Ok(None),
         // A size query uses this result as proof of presence. Never decode unread bytes.
         CR_BUFFER_SMALL => Ok(Some((DEVPROPTYPE::default(), size))),
         CR_SUCCESS => Ok(Some((kind, size))),
@@ -1047,5 +1058,20 @@ mod tests {
         assert!(source.take_due(60_000));
         source.reconcile(Ok(classic(false, Some(99))), 60_000, &hub);
         assert_eq!(source.deadline(), None, "idle discovery does not poll");
+    }
+
+    #[test]
+    fn a_node_removed_mid_scan_reads_as_no_value() {
+        use windows::Win32::Devices::DeviceAndDriverInstallation::CR_FAILURE;
+        let none = DEVPROPTYPE::default();
+        // Unpairing during a scan: the node can go between locating it and reading it.
+        assert_eq!(
+            property_result(CR_NO_SUCH_DEVNODE, none, 0).ok(),
+            Some(None)
+        );
+        assert_eq!(property_result(CR_NO_SUCH_VALUE, none, 0).ok(), Some(None));
+        let byte = Some(Some((DEVPROP_TYPE_BYTE, 1)));
+        assert_eq!(property_result(CR_SUCCESS, DEVPROP_TYPE_BYTE, 1).ok(), byte);
+        assert!(property_result(CR_FAILURE, none, 0).is_err());
     }
 }
