@@ -169,10 +169,10 @@ pub struct HidppEngine {
     /// The software ids sent to each index so far, bit `n` for id `n`: a reply carrying
     /// one of them may be a late answer of ours.
     sent_ids: BTreeMap<u8, u16>,
-    /// Ids of ours seen on another program's replies (bit `n` for id `n`): a request
-    /// carrying one could take that program's reply for its answer, so `give_up_request`
-    /// skips them.
-    foreign_ids: u16,
+    /// Ids of ours seen on another program's replies from each index (bit `n` for id
+    /// `n`): a request to that index carrying one could take that program's reply for
+    /// its answer, so the index's ids skip them. Per index, as replies are matched.
+    foreign_ids: BTreeMap<u8, u16>,
     /// Indices whose link came up while unknown: discovered on the next group grant.
     pending: BTreeSet<u8>,
     /// Slots whose one late-reply rediscovery is used up; re-armed by a 0x41 for
@@ -277,7 +277,7 @@ impl HidppEngine {
             in_flight: BTreeMap::new(),
             sw_ids: BTreeMap::new(),
             sent_ids: BTreeMap::new(),
-            foreign_ids: 0,
+            foreign_ids: BTreeMap::new(),
             pending: BTreeSet::new(),
             late_used: BTreeSet::new(),
             wpids: BTreeMap::new(),
@@ -362,7 +362,14 @@ impl HidppEngine {
             // Replaced unanswered: its reply may still come.
             self.give_up_request(index);
         }
-        let sw_id = self.sw_id(index);
+        let mut sw_id = self.sw_id(index);
+        // Another program was seen using it since it was picked: move on if we can.
+        if self.foreign(index, sw_id)
+            && let Some(free) = self.next_free(index, sw_id)
+        {
+            sw_id = free;
+            self.sw_ids.insert(index, free);
+        }
         *self.sent_ids.entry(index).or_default() |= 1 << sw_id;
         actions.push(Action::Send {
             grant: c.grant,
@@ -393,18 +400,30 @@ impl HidppEngine {
     /// still come, answers none of them. With every other id taken, simply the next one.
     fn give_up_request(&mut self, index: u8) {
         let current = self.sw_id(index);
-        let mut next = current;
-        let free = loop {
+        let next = self
+            .next_free(index, current)
+            .unwrap_or_else(|| frame::next_sw_id(current));
+        self.sw_ids.insert(index, next);
+    }
+
+    /// The first id after `current` that no other program was seen using on `index`;
+    /// `None` when every other id is taken.
+    fn next_free(&self, index: u8, current: u8) -> Option<u8> {
+        let mut next = frame::next_sw_id(current);
+        while next != current {
+            if !self.foreign(index, next) {
+                return Some(next);
+            }
             next = frame::next_sw_id(next);
-            if next == current {
-                break None;
-            }
-            if self.foreign_ids & 1 << next == 0 {
-                break Some(next);
-            }
-        };
-        self.sw_ids
-            .insert(index, free.unwrap_or_else(|| frame::next_sw_id(current)));
+        }
+        None
+    }
+
+    /// Whether another program was seen using `sw_id` on `index`.
+    fn foreign(&self, index: u8, sw_id: u8) -> bool {
+        self.foreign_ids
+            .get(&index)
+            .is_some_and(|ids| ids & 1 << sw_id != 0)
     }
 
     /// Whether `sw_id` went out with a request to `index`.
@@ -415,19 +434,34 @@ impl HidppEngine {
     }
 
     /// Notes the software id of `frame`, which answers none of our requests: one of ours
-    /// that never went to its index is another program's.
+    /// that never went to its index is another program's. HID++ 1.0 notifications share
+    /// the shape of a feature report but carry data where the id would be (a 0x0D battery
+    /// notification's byte 3 is the percent), so they are left out.
     fn note_foreign(&mut self, frame: &[u8]) {
         let Some((index, sw_id)) = frame::feature_sw_id(frame) else {
             return;
         };
+        if self.receiver
+            && frame[0] == SHORT
+            && matches!(frame[2], LINK_NOTIFICATION | CONNECT_DISCONNECT)
+        {
+            return;
+        }
         // A direct device may answer as index 0x00 instead of 0xFF.
         let index = if !self.receiver && index == 0 {
             DIRECT
         } else {
             index
         };
+        if self
+            .devices
+            .get(&index)
+            .is_some_and(|d| matches!(d.decoder, Decoder::Reg0D | Decoder::Reg07))
+        {
+            return;
+        }
         if frame::is_ours(sw_id) && !self.sent(index, sw_id) {
-            self.foreign_ids |= 1 << sw_id;
+            *self.foreign_ids.entry(index).or_default() |= 1 << sw_id;
         }
     }
 
@@ -2113,6 +2147,20 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
     }
 
     #[test]
+    fn an_id_taken_after_it_was_picked_is_not_sent() {
+        let mut e = headset_stalled();
+        // The lookup is given up: 0xC is next.
+        e.on_tick(4_001);
+        // Another program's reply with 0xC comes before our next request.
+        let other = l(&[0x11, 0xFF, 0x00, 0x1C, 0x04, 0x02, 0x00]);
+        assert!(input(&mut e, LONG_C, &other, 5_000).is_empty());
+        e.on_tick(6_001);
+        let gk = e.group_key();
+        let a = e.on_grant(&grant_at(6, &gk, Trigger::Rediscovery, 6_001), 6_001);
+        assert_eq!(sent(&a), vec![sw(headset_ping(), 0x0D)]);
+    }
+
+    #[test]
     fn rediscovery_that_succeeds_registers() {
         let mut e = headset_stalled();
         e.on_tick(4_001);
@@ -2592,6 +2640,36 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
     }
 
     #[test]
+    fn an_id_another_program_uses_on_one_slot_stays_free_on_others() {
+        let mut e = receiver_notified();
+        let gk = e.group_key();
+        input(
+            &mut e,
+            SHORT_C,
+            &[0x10, 0x01, 0x41, 0x04, 0x00, 0x93, 0x40],
+            3,
+        );
+        let ping = s(&[0x10, 1, 0x00, 0x1B, 0x00, 0x00, 0x5A]);
+        assert_eq!(
+            sent(&e.on_grant(&grant(2, &gk, Trigger::Connected), 10)),
+            vec![ping.clone()]
+        );
+        // Another program uses 0xC with slot 2: only slot 2 avoids it.
+        let other = l(&[0x11, 2, 0x00, 0x1C, 0x04, 0x02, 0x00]);
+        assert!(input(&mut e, LONG_C, &other, 11).is_empty());
+        e.on_tick(10 + 4_000);
+
+        // Slot 1's late reply; its next ping moves on to 0xC all the same.
+        let late = l(&[0x11, 1, 0x00, 0x1B, 0x04, 0x02, 0x5A]);
+        let a = input(&mut e, LONG_C, &late, 4_100);
+        assert_eq!(a, vec![Action::Connected(gk.clone())]);
+        assert_eq!(
+            sent(&e.on_grant(&grant(3, &gk, Trigger::Connected), 4_101)),
+            vec![sw(ping, 0x0C)]
+        );
+    }
+
+    #[test]
     fn a_slot_keeps_its_own_software_ids() {
         // The receiver's slot report times out: its own id moves on, the slots' do not.
         let mut e = HidppEngine::new(&receiver_group(), &catalog());
@@ -2874,6 +2952,22 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         assert!(matches!(a.as_slice(), [Action::Register { .. }]), "{a:?}");
         assert_eq!(e.next_deadline(), None);
         e
+    }
+
+    #[test]
+    fn hidpp10_notifications_mark_no_id_foreign() {
+        let mut e = hidpp10_engine();
+        // 0x0D battery notification at 60 % (0x3C): byte 3 is the percent, not an id.
+        let a = input(&mut e, SHORT_C, &s(&[0x10, 1, 0x0D, 0x3C, 0x00, 0x00]), 5);
+        assert!(matches!(a.as_slice(), [Action::Update(_)]), "{a:?}");
+        // A link notification for another slot: byte 3 is the protocol, not an id.
+        input(
+            &mut e,
+            SHORT_C,
+            &s(&[0x10, 2, 0x41, 0x0C, 0x00, 0x93, 0x40]),
+            6,
+        );
+        assert!(e.foreign_ids.is_empty(), "{:?}", e.foreign_ids);
     }
 
     #[test]
