@@ -897,11 +897,16 @@ impl Hub {
                                 issued_ms: now,
                             }),
                         }),
-                        Err(reason) => pass.out.push(HubOutput::WriteRefused {
-                            kind,
-                            collection,
-                            reason,
-                        }),
+                        Err(reason) => {
+                            if let Some(slot) = self.engines.get_mut(&gid) {
+                                slot.engine.on_write_refused(collection, &bytes);
+                            }
+                            pass.out.push(HubOutput::WriteRefused {
+                                kind,
+                                collection,
+                                reason,
+                            });
+                        }
                     }
                 }
                 Action::Register {
@@ -1155,6 +1160,7 @@ mod tests {
     enum Call {
         Grant(Grant),
         Report(CollectionId, ReportOrigin, Vec<u8>),
+        Refused(CollectionId, Vec<u8>),
         Tick(Ms),
     }
 
@@ -1258,6 +1264,13 @@ mod tests {
             s.calls
                 .push(Call::Report(collection, origin, bytes.to_vec()));
             s.on_report.pop_front().unwrap_or_default()
+        }
+
+        fn on_write_refused(&mut self, collection: CollectionId, bytes: &[u8]) {
+            self.script
+                .borrow_mut()
+                .calls
+                .push(Call::Refused(collection, bytes.to_vec()));
         }
 
         fn on_tick(&mut self, now: Ms) -> Vec<Action> {
@@ -1552,9 +1565,14 @@ quirks = { query_wakes = true }
         let out = hub.handle(report(1), 5);
 
         assert!(sends(&out).is_empty(), "{out:?}");
+        // The report reached the engine, which then hears its write was refused.
+        let calls = f.borrow().calls.clone();
         assert_eq!(
-            f.borrow().calls.last(),
-            Some(&Call::Report(coll(1), ReportOrigin::Input, vec![0x11]))
+            calls[calls.len() - 2..],
+            [
+                Call::Report(coll(1), ReportOrigin::Input, vec![0x11]),
+                Call::Refused(coll(1), vec![0xB0]),
+            ]
         );
     }
 
@@ -1622,6 +1640,18 @@ quirks = { query_wakes = true }
                 refused(ReportKind::Output, coll(1), WriteRefusal::Grant),
             ]
         );
+        // The engine hears of every refusal, with the bytes it proposed.
+        let calls = &f.borrow().calls;
+        let told: Vec<_> = calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::Refused(collection, bytes) => Some((*collection, bytes.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 7, "{told:?}");
+        assert_eq!(told[0], (CollectionId(99), valid.to_vec()));
+        assert_eq!(told[6], (coll(1), valid.to_vec()));
     }
 
     #[test]
