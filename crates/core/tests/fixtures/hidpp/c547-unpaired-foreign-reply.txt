@@ -1,0 +1,53 @@
+# LIGHTSPEED receiver 046D:C547 ("USB Receiver") with a HID++ 2.0 mouse on
+# slot 1 that is discovered, then unpaired; afterwards another program's
+# reply from slot 1 carries software id 0xB.
+#
+# Synthetic transcript, built on receiver_mouse_discovery.txt (same sources).
+# Windows hands every program reading the receiver all of its reports, so
+# another HID++ client's replies reach BatterySight too. Every request to slot
+# 1 here was answered: none was given up, so no late reply of ours can come,
+# and the 0xB reply must not be taken for one (a late reply rediscovers the
+# slot, which would ping a device the receiver just reported unpaired).
+#
+# Format: `out <short|long> <hex>` is a frame BatterySight writes, `in` one it
+# reads, `@t+<ms>` lets time pass and ticks the hub; frames shorter than their
+# role (7 / 20 bytes) are zero-padded. The `out` lines after an input are the
+# writes that input causes. Each `in` advances the clock by 1 ms.
+
+# Group arrival: read the receiver's notification flags (register 0x00).
+out short 10 FF 81 00 00 00 00
+in  short 10 FF 81 00 00 00 00
+# Wireless notifications off: set only bit 0x01 of the middle byte.
+out short 10 FF 80 00 00 01 00
+in  short 10 FF 80 00 00 00 00
+# Ask the receiver to report every paired slot.
+out short 10 FF 80 02 02 00 00
+in  short 10 FF 80 02 00 00 00
+# Slot 1 linked -> Connected grant on the receiver -> ping slot 1.
+in  short 10 01 41 04 00 93 40
+out short 10 01 00 1B 00 00 5A
+# Every request is answered at once, all with software id 0xB.
+in  long  11 01 00 1B 04 02 5A
+out short 10 01 00 0B 00 05 00
+in  long  11 01 00 0B 03
+out short 10 01 00 0B 00 03 00
+in  long  11 01 00 0B 02
+out short 10 01 00 0B 10 04 00
+in  long  11 01 00 0B 06
+out short 10 01 03 0B 00 00 00
+in  long  11 01 03 0B 10
+out short 10 01 03 1B 00 00 00
+in  long  11 01 03 1B 50 52 4F 20 58 20 53 75 70 65 72 6C 69 67 68 74
+out short 10 01 03 2B 00 00 00
+in  long  11 01 03 2B 03
+out short 10 01 02 0B 00 00 00
+in  long  11 01 02 0B 00 1A 2B 3C 4D
+out short 10 01 06 1B 00 00 00
+# 0x1004 fn 1: 80 %, discharging -> registered.
+in  long  11 01 06 1B 50 04 00 00
+# Receiver 0x40 on slot 1, unpaired (byte 3 bit 1) -> unregistered.
+in  short 10 01 40 02 00 00 00
+# Another program's ping reply from slot 1 with 0xB: no write.
+in  long  11 01 00 1B 04 02 5A
+# Time passes: nothing is asked of the slot.
+@t+10000

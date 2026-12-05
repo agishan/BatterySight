@@ -182,6 +182,10 @@ pub struct HidppEngine {
     /// The software id of the last feature request given up on each index: its late reply
     /// may still come, so the index's next id is never it.
     abandoned_ids: BTreeMap<u8, u8>,
+    /// The software ids of every feature request given up on each index (bit `n` for id
+    /// `n`): only a reply carrying one of them can be a late answer of ours. An answered
+    /// request has no late reply, so another program's reply carrying its id is not one.
+    given_up_ids: BTreeMap<u8, u16>,
     /// Indices whose link came up while unknown: discovered on the next group grant.
     pending: BTreeSet<u8>,
     /// Slots whose one late-reply rediscovery is used up; re-armed by a 0x41 for
@@ -288,6 +292,7 @@ impl HidppEngine {
             sent_ids: BTreeMap::new(),
             foreign_ids: BTreeMap::new(),
             abandoned_ids: BTreeMap::new(),
+            given_up_ids: BTreeMap::new(),
             pending: BTreeSet::new(),
             late_used: BTreeSet::new(),
             wpids: BTreeMap::new(),
@@ -423,6 +428,7 @@ impl HidppEngine {
             return;
         }
         self.abandoned_ids.insert(index, dropped.sw_id);
+        *self.given_up_ids.entry(index).or_default() |= 1 << dropped.sw_id;
         let current = self.sw_id(index);
         let next = self.next_free(index, current).unwrap_or_else(|| {
             // Every other id is taken: the next one that was not just given up.
@@ -457,6 +463,13 @@ impl HidppEngine {
     /// Whether another program was seen using `sw_id` on `index`.
     fn foreign(&self, index: u8, sw_id: u8) -> bool {
         self.foreign_ids
+            .get(&index)
+            .is_some_and(|ids| ids & 1 << sw_id != 0)
+    }
+
+    /// Whether a feature request to `index` carrying `sw_id` was ever given up.
+    fn given_up(&self, index: u8, sw_id: u8) -> bool {
+        self.given_up_ids
             .get(&index)
             .is_some_and(|ids| ids & 1 << sw_id != 0)
     }
@@ -784,11 +797,12 @@ impl HidppEngine {
             self.forget(index, actions);
             return;
         }
-        // A feature reply carrying a software id we sent the slot, with nothing in flight.
+        // A feature reply carrying the software id of a request to the slot we gave up,
+        // with nothing in flight. An id that was answered has no late reply.
         if self.receiver
             && RECEIVER_SLOTS.contains(&index)
             && sub < FIRST_REGISTER_SUB_ID
-            && self.sent(index, address & 0x0F)
+            && self.given_up(index, address & 0x0F)
         {
             self.late_reply(index, actions);
         }
@@ -2940,6 +2954,25 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
             let a = input(&mut e, LONG_C, &frame, 3);
             assert!(a.is_empty(), "{frame:02X?}: {a:?}");
         }
+    }
+
+    #[test]
+    fn an_answered_id_is_not_a_late_reply() {
+        // Slot 1's 0xB requests were all answered; the mouse is then unpaired.
+        let mut e = mouse_engine();
+        let a = input(
+            &mut e,
+            SHORT_C,
+            &[0x10, 0x01, 0x40, 0x02, 0x00, 0x00, 0x00],
+            10,
+        );
+        assert_eq!(a, vec![Action::Unregister(mouse_key())]);
+        // Another program's 0xB ping reply from the slot: none of ours was given up, so
+        // it is no late reply and wakes no rediscovery of the unpaired slot.
+        let other = l(&[0x11, 1, 0x00, 0x1B, 0x04, 0x02, 0x5A]);
+        let a = input(&mut e, LONG_C, &other, 11);
+        assert!(a.is_empty(), "{a:?}");
+        assert_eq!(e.next_deadline(), None);
     }
 
     #[test]

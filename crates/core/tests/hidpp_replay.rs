@@ -373,6 +373,25 @@ fn c547_late_ping_reply() {
     check(&hub, name, &c547_mouse());
 }
 
+#[test]
+fn an_answered_id_is_not_a_late_reply() {
+    let name = "c547-unpaired-foreign-reply.txt";
+    let hub = replay(
+        name,
+        include_str!("fixtures/hidpp/c547-unpaired-foreign-reply.txt"),
+        receiver(),
+    );
+    // Unpaired, kept offline at its last level, and not rediscovered.
+    check(
+        &hub,
+        name,
+        &Expect {
+            presence: Presence::Offline,
+            ..c547_mouse()
+        },
+    );
+}
+
 /// The Superlight of the owner captures, named by its catalog entry (wireless PID 0x4093 from
 /// the receiver's 0x41); it calls itself "PRO X Wireless". Its unit id is a synthetic one.
 fn superlight(level: u8, presence: Presence) -> Expect {
