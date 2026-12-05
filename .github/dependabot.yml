@@ -15,6 +15,9 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    # A hijacked or broken action release is usually pulled within days.
+    cooldown:
+      default-days: 3
     groups:
       actions:
         patterns: ["*"]
