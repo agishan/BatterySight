@@ -27,36 +27,37 @@ in  long 11 FF 00 0F 00
 @t+3997
 # A 0x1F20 broadcast from the still unregistered headset: no write.
 in  long 11 FF 06 00 0E B2 01
-# t = 6 001, 2 s after the failure: discovery starts over with a ping.
+# t = 6 001, 2 s after the failure: discovery starts over with a ping. The
+# lookup was given up, so from here on requests carry software id 0xC.
 @t+1999
-out long 11 FF 00 1B 00 00 5A
-in  long 11 FF 00 1B 04 02 5A
+out long 11 FF 00 1C 00 00 5A
+in  long 11 FF 00 1C 04 02 5A
 # Root getFeature: 0x0005 -> index 3, 0x0003 -> index 2, 0x1004, 0x1000 and
 # 0x1001 absent, 0x1F20 -> index 6.
-out long 11 FF 00 0B 00 05 00
-in  long 11 FF 00 0B 03
-out long 11 FF 00 0B 00 03 00
-in  long 11 FF 00 0B 02
-out long 11 FF 00 0B 10 04 00
-in  long 11 FF 00 0B 00
-out long 11 FF 00 0B 10 00 00
-in  long 11 FF 00 0B 00
-out long 11 FF 00 0B 10 01 00
-in  long 11 FF 00 0B 00
-out long 11 FF 00 0B 1F 20 00
-in  long 11 FF 00 0B 06
+out long 11 FF 00 0C 00 05 00
+in  long 11 FF 00 0C 03
+out long 11 FF 00 0C 00 03 00
+in  long 11 FF 00 0C 02
+out long 11 FF 00 0C 10 04 00
+in  long 11 FF 00 0C 00
+out long 11 FF 00 0C 10 00 00
+in  long 11 FF 00 0C 00
+out long 11 FF 00 0C 10 01 00
+in  long 11 FF 00 0C 00
+out long 11 FF 00 0C 1F 20 00
+in  long 11 FF 00 0C 06
 # 0x0005 fn 0: name length 29; fn 1 at offsets 0 and 16; fn 2: type 8 (headset).
-out long 11 FF 03 0B 00 00 00
-in  long 11 FF 03 0B 1D
-out long 11 FF 03 1B 00 00 00
-in  long 11 FF 03 1B 50 52 4F 20 58 20 57 69 72 65 6C 65 73 73 20 47
-out long 11 FF 03 1B 10 00 00
-in  long 11 FF 03 1B 61 6D 69 6E 67 20 48 65 61 64 73 65 74
-out long 11 FF 03 2B 00 00 00
-in  long 11 FF 03 2B 08
+out long 11 FF 03 0C 00 00 00
+in  long 11 FF 03 0C 1D
+out long 11 FF 03 1C 00 00 00
+in  long 11 FF 03 1C 50 52 4F 20 58 20 57 69 72 65 6C 65 73 73 20 47
+out long 11 FF 03 1C 10 00 00
+in  long 11 FF 03 1C 61 6D 69 6E 67 20 48 65 61 64 73 65 74
+out long 11 FF 03 2C 00 00 00
+in  long 11 FF 03 2C 08
 # 0x0003 fn 0: placeholder unit id FFFFFFFF -> key logi:0ABA:255.
-out long 11 FF 02 0B 00 00 00
-in  long 11 FF 02 0B 01 FF FF FF FF
+out long 11 FF 02 0C 00 00 00
+in  long 11 FF 02 0C 01 FF FF FF FF
 # 0x1F20 fn 0: 0x0EB2 = 3762 mV, discharging -> registered online.
-out long 11 FF 06 0B 00 00 00
-in  long 11 FF 06 0B 0E B2 01
+out long 11 FF 06 0C 00 00 00
+in  long 11 FF 06 0C 0E B2 01

@@ -36,7 +36,7 @@ use super::discovery::{
     self, Decoder, ERR_CONNECT_FAIL, ERR_RESOURCE_ERROR, ERR_UNKNOWN_DEVICE, Found,
     IdentityFeatures, Next, REG_BATTERY_CHARGE, REG_BATTERY_STATUS, Request, Step,
 };
-use super::frame::{FIRST_REGISTER_SUB_ID, LONG, Reply, ReplyAddress, SHORT, SW_ID};
+use super::frame::{self, FIRST_REGISTER_SUB_ID, LONG, Reply, ReplyAddress, SHORT, SW_ID};
 
 pub(crate) const COMMAND_ROLE: CollectionRole = discovery::COMMAND;
 
@@ -112,6 +112,14 @@ impl Conversation {
 struct InFlight {
     conversation: Conversation,
     request: Request,
+    /// The software id the request went out with: only a reply carrying it is its answer.
+    sw_id: u8,
+    /// A feature request, and the first to carry `sw_id` to its index: should it not go
+    /// out, the id was never sent there.
+    first_sw_id_use: bool,
+    /// The hub refused it or the transport could not start it: it answers no reply, and
+    /// timing out it gives up nothing.
+    unsent: bool,
     deadline: Ms,
 }
 
@@ -158,6 +166,22 @@ pub struct HidppEngine {
     no_in_use_push: bool,
     devices: BTreeMap<u8, Device>,
     in_flight: BTreeMap<u8, InFlight>,
+    /// Software id of the next feature request per index ([`SW_ID`] when absent); an
+    /// index's moves on whenever a request to it is given up ([`frame::next_sw_id`]), so
+    /// its late reply is not taken for a later request's. Replies are matched per index,
+    /// so timeouts on other slots never cycle an index back to an id it gave up. Kept
+    /// across `forget`: a late reply to a forgotten slot still has nothing to answer.
+    sw_ids: BTreeMap<u8, u8>,
+    /// The software ids sent to each index so far, bit `n` for id `n`: a reply carrying
+    /// one of them may be a late answer of ours.
+    sent_ids: BTreeMap<u8, u16>,
+    /// Ids of ours seen on another program's replies from each index (bit `n` for id
+    /// `n`): a request to that index carrying one could take that program's reply for
+    /// its answer, so the index's ids skip them. Per index, as replies are matched.
+    foreign_ids: BTreeMap<u8, u16>,
+    /// The software id of the last feature request given up on each index: its late reply
+    /// may still come, so the index's next id is never it.
+    abandoned_ids: BTreeMap<u8, u8>,
     /// Indices whose link came up while unknown: discovered on the next group grant.
     pending: BTreeSet<u8>,
     /// Slots whose one late-reply rediscovery is used up; re-armed by a 0x41 for
@@ -260,6 +284,10 @@ impl HidppEngine {
             no_in_use_push: quirks.is_some_and(|q| q.no_in_use_push),
             devices: BTreeMap::new(),
             in_flight: BTreeMap::new(),
+            sw_ids: BTreeMap::new(),
+            sent_ids: BTreeMap::new(),
+            foreign_ids: BTreeMap::new(),
+            abandoned_ids: BTreeMap::new(),
             pending: BTreeSet::new(),
             late_used: BTreeSet::new(),
             wpids: BTreeMap::new(),
@@ -340,11 +368,29 @@ impl HidppEngine {
             }
             return;
         }
+        if let Some(replaced) = self.in_flight.remove(&index) {
+            // Replaced unanswered: its reply may still come.
+            self.give_up_request(index, &replaced);
+        }
+        let mut sw_id = self.sw_id(index);
+        // Another program was seen using it since it was picked: move on if we can.
+        if self.foreign(index, sw_id)
+            && let Some(free) = self.next_free(index, sw_id)
+        {
+            sw_id = free;
+            self.sw_ids.insert(index, free);
+        }
+        // Register requests carry no software id.
+        let first_sw_id_use =
+            matches!(request, Request::Feature { .. }) && !self.sent(index, sw_id);
+        if first_sw_id_use {
+            *self.sent_ids.entry(index).or_default() |= 1 << sw_id;
+        }
         actions.push(Action::Send {
             grant: c.grant,
             collection: self.out,
             kind: ReportKind::Output,
-            bytes: request.bytes(self.report_id, index),
+            bytes: request.bytes(self.report_id, index, sw_id),
             deadline: None,
         });
         let deadline = now.saturating_add(Ms::from(self.timeout(index)));
@@ -353,9 +399,105 @@ impl HidppEngine {
             InFlight {
                 conversation: c,
                 request,
+                sw_id,
+                first_sw_id_use,
+                unsent: false,
                 deadline,
             },
         );
+    }
+
+    /// Software id of the next feature request to `index`.
+    fn sw_id(&self, index: u8) -> u8 {
+        self.sw_ids.get(&index).copied().unwrap_or(SW_ID)
+    }
+
+    /// A request to `index` is dropped unanswered: later requests to it go out with the
+    /// next software id another program has not been seen using, so its reply, should it
+    /// still come, answers none of them. With every other id taken, simply the next one.
+    /// A register request's reply cannot pass for a feature reply: no new id for it.
+    /// A request that never went out has no late reply: its id stays, and so does the
+    /// record of the last one given up.
+    fn give_up_request(&mut self, index: u8, dropped: &InFlight) {
+        if dropped.unsent || !matches!(dropped.request, Request::Feature { .. }) {
+            return;
+        }
+        self.abandoned_ids.insert(index, dropped.sw_id);
+        let current = self.sw_id(index);
+        let next = self.next_free(index, current).unwrap_or_else(|| {
+            // Every other id is taken: the next one that was not just given up.
+            let next = frame::next_sw_id(current);
+            if self.abandoned(index, next) {
+                frame::next_sw_id(next)
+            } else {
+                next
+            }
+        });
+        self.sw_ids.insert(index, next);
+    }
+
+    /// The first id after `current` that no other program was seen using on `index` and
+    /// that is not the one `index` last gave up; `None` when there is none.
+    fn next_free(&self, index: u8, current: u8) -> Option<u8> {
+        let mut next = frame::next_sw_id(current);
+        while next != current {
+            if !self.foreign(index, next) && !self.abandoned(index, next) {
+                return Some(next);
+            }
+            next = frame::next_sw_id(next);
+        }
+        None
+    }
+
+    /// Whether `sw_id` is the one `index` last gave up.
+    fn abandoned(&self, index: u8, sw_id: u8) -> bool {
+        self.abandoned_ids.get(&index) == Some(&sw_id)
+    }
+
+    /// Whether another program was seen using `sw_id` on `index`.
+    fn foreign(&self, index: u8, sw_id: u8) -> bool {
+        self.foreign_ids
+            .get(&index)
+            .is_some_and(|ids| ids & 1 << sw_id != 0)
+    }
+
+    /// Whether `sw_id` went out with a request to `index`.
+    fn sent(&self, index: u8, sw_id: u8) -> bool {
+        self.sent_ids
+            .get(&index)
+            .is_some_and(|ids| ids & 1 << sw_id != 0)
+    }
+
+    /// Notes the software id of `frame`, which answers none of our requests: one of ours
+    /// that never went to its index is another program's. HID++ 1.0 notifications share
+    /// the shape of a feature report but carry data where the id would be (a 0x0D battery
+    /// notification's byte 3 is the percent), so they are left out.
+    fn note_foreign(&mut self, frame: &[u8]) {
+        let Some((index, sw_id)) = frame::feature_sw_id(frame) else {
+            return;
+        };
+        if self.receiver
+            && frame[0] == SHORT
+            && matches!(frame[2], LINK_NOTIFICATION | CONNECT_DISCONNECT)
+        {
+            return;
+        }
+        // A direct device may answer as index 0x00 instead of 0xFF.
+        let index = if !self.receiver && index == 0 {
+            DIRECT
+        } else {
+            index
+        };
+        if self
+            .devices
+            .get(&index)
+            .is_some_and(|d| matches!(d.decoder, Decoder::Reg0D | Decoder::Reg07))
+        {
+            return;
+        }
+        if frame::is_ours(sw_id) && !self.sent(index, sw_id) {
+            *self.foreign_ids.entry(index).or_default() |= 1 << sw_id;
+        }
     }
 
     /// Pings each idle index in `indices`.
@@ -611,7 +753,9 @@ impl HidppEngine {
 
     /// The device on `index` is gone (unpaired): drop it so the next link-up rediscovers the index.
     fn forget(&mut self, index: u8, actions: &mut Vec<Action>) {
-        self.in_flight.remove(&index);
+        if let Some(dropped) = self.in_flight.remove(&index) {
+            self.give_up_request(index, &dropped);
+        }
         self.late_used.remove(&index);
         self.wpids.remove(&index);
         if let Some(d) = self.devices.remove(&index) {
@@ -640,11 +784,11 @@ impl HidppEngine {
             self.forget(index, actions);
             return;
         }
-        // A feature reply carrying our software id from a slot with nothing in flight.
+        // A feature reply carrying a software id we sent the slot, with nothing in flight.
         if self.receiver
             && RECEIVER_SLOTS.contains(&index)
             && sub < FIRST_REGISTER_SUB_ID
-            && address & 0x0F == SW_ID
+            && self.sent(index, address & 0x0F)
         {
             self.late_reply(index, actions);
         }
@@ -855,12 +999,16 @@ impl Engine for HidppEngine {
         let mut actions = Vec::new();
         // Replies may come on either collection of the group.
         let answer = self.in_flight.iter().find_map(|(&index, f)| {
+            // A request that never went out answers nothing.
+            if f.unsent {
+                return None;
+            }
             let from = if self.is_direct(index) {
                 ReplyAddress::Direct
             } else {
                 ReplyAddress::Exact(index)
             };
-            match f.request.reply(bytes, from) {
+            match f.request.reply(bytes, from, f.sw_id) {
                 Reply::NotMine => None,
                 reply => Some((index, reply)),
             }
@@ -871,10 +1019,33 @@ impl Engine for HidppEngine {
                     self.advance(index, f.conversation, reply, now, &mut actions);
                 }
             }
-            None => self.on_event(bytes, &mut actions),
+            None => {
+                self.note_foreign(bytes);
+                self.on_event(bytes, &mut actions);
+            }
         }
         self.settle_discovery(now, &mut actions);
         actions
+    }
+
+    fn on_write_not_sent(&mut self, _collection: CollectionId, bytes: &[u8]) {
+        let Some(&index) = bytes.get(1) else {
+            return;
+        };
+        let Some(f) = self.in_flight.get_mut(&index) else {
+            return;
+        };
+        if f.request.bytes(self.report_id, index, f.sw_id) != bytes {
+            return;
+        }
+        f.unsent = true;
+        // The id never went out with it: a reply carrying it is not a late one of ours.
+        if f.first_sw_id_use {
+            f.first_sw_id_use = false;
+            if let Some(ids) = self.sent_ids.get_mut(&index) {
+                *ids &= !(1 << f.sw_id);
+            }
+        }
     }
 
     fn on_tick(&mut self, now: Ms) -> Vec<Action> {
@@ -889,6 +1060,7 @@ impl Engine for HidppEngine {
             let Some(f) = self.in_flight.remove(&index) else {
                 continue;
             };
+            self.give_up_request(index, &f);
             if self.discovering && index == DIRECT {
                 self.unanswered = true;
             }
@@ -1070,6 +1242,21 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         let mut f = head.to_vec();
         f.resize(20, 0);
         f
+    }
+
+    /// HID++ 2.0 feature request or reply `frame` carrying software id `sw_id`.
+    fn sw(mut frame: Vec<u8>, sw_id: u8) -> Vec<u8> {
+        let at = if frame[2] == 0xFF { 4 } else { 3 };
+        frame[at] = frame[at] & 0xF0 | sw_id;
+        frame
+    }
+
+    /// `script` with every frame carrying software id `sw_id`.
+    fn script_sw(script: Vec<(Vec<u8>, Vec<u8>)>, sw_id: u8) -> Vec<(Vec<u8>, Vec<u8>)> {
+        script
+            .into_iter()
+            .map(|(reply, want)| (sw(reply, sw_id), sw(want, sw_id)))
+            .collect()
     }
 
     fn grant(id: u32, subject: &DeviceKey, trigger: Trigger) -> Grant {
@@ -1998,7 +2185,109 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
 
         let gk = e.group_key();
         let a = e.on_grant(&grant_at(6, &gk, Trigger::Rediscovery, 6_002), 6_002);
-        assert_eq!(sent(&a), vec![headset_ping()]);
+        // The lookup was given up: the next software id.
+        assert_eq!(sent(&a), vec![sw(headset_ping(), 0x0C)]);
+    }
+
+    #[test]
+    fn timeout_skips_an_id_another_program_uses() {
+        let mut e = headset_stalled();
+        // Another program's ping reply carries 0xC, an id of ours never sent here.
+        let other = l(&[0x11, 0xFF, 0x00, 0x1C, 0x04, 0x02, 0x00]);
+        assert!(input(&mut e, LONG_C, &other, 2).is_empty());
+        e.on_tick(4_001);
+        e.on_tick(6_001);
+        let gk = e.group_key();
+        let a = e.on_grant(&grant_at(6, &gk, Trigger::Rediscovery, 6_001), 6_001);
+        assert_eq!(sent(&a), vec![sw(headset_ping(), 0x0D)]);
+        // Its replies keep answering nothing of ours.
+        assert!(input(&mut e, LONG_C, &other, 6_002).is_empty());
+        assert!(e.in_flight.contains_key(&DIRECT));
+    }
+
+    #[test]
+    fn an_id_taken_after_it_was_picked_is_not_sent() {
+        let mut e = headset_stalled();
+        // The lookup is given up: 0xC is next.
+        e.on_tick(4_001);
+        // Another program's reply with 0xC comes before our next request.
+        let other = l(&[0x11, 0xFF, 0x00, 0x1C, 0x04, 0x02, 0x00]);
+        assert!(input(&mut e, LONG_C, &other, 5_000).is_empty());
+        e.on_tick(6_001);
+        let gk = e.group_key();
+        let a = e.on_grant(&grant_at(6, &gk, Trigger::Rediscovery, 6_001), 6_001);
+        assert_eq!(sent(&a), vec![sw(headset_ping(), 0x0D)]);
+    }
+
+    #[test]
+    fn a_retry_never_takes_the_id_just_given_up() {
+        let mut e = headset_stalled();
+        // Another program uses 0xD and 0xE here.
+        for f in [
+            l(&[0x11, 0xFF, 0x00, 0x1D, 0x04, 0x02, 0x00]),
+            l(&[0x11, 0xFF, 0x00, 0x1E, 0x04, 0x02, 0x00]),
+        ] {
+            assert!(input(&mut e, LONG_C, &f, 2).is_empty());
+        }
+        // The 0xB lookup is given up: 0xC is next. Then 0xC turns out taken too.
+        e.on_tick(4_001);
+        let other = l(&[0x11, 0xFF, 0x00, 0x1C, 0x04, 0x02, 0x00]);
+        assert!(input(&mut e, LONG_C, &other, 5_000).is_empty());
+        e.on_tick(6_001);
+        let gk = e.group_key();
+        let a = e.on_grant(&grant_at(6, &gk, Trigger::Rediscovery, 6_001), 6_001);
+        // Nothing is free but the given-up 0xB, whose late reply may still come: keep 0xC.
+        assert_eq!(sent(&a), vec![sw(headset_ping(), 0x0C)]);
+    }
+
+    #[test]
+    fn a_refused_request_leaves_its_id_unsent() {
+        let mut e = headset_stalled();
+        e.on_tick(4_001);
+        e.on_tick(6_001);
+        let gk = e.group_key();
+        let a = e.on_grant(&grant_at(6, &gk, Trigger::Rediscovery, 6_001), 6_001);
+        let ping = sw(headset_ping(), 0x0C);
+        assert_eq!(sent(&a), vec![ping.clone()]);
+        assert!(e.sent(DIRECT, 0x0C));
+        e.on_write_not_sent(LONG_C, &ping);
+        assert!(!e.sent(DIRECT, 0x0C), "0xC never went out");
+        // 0xB did go out (the first ping and lookup): another refusal does not unsend it.
+        e.on_write_not_sent(LONG_C, &headset_ping());
+        assert!(e.sent(DIRECT, SW_ID));
+    }
+
+    #[test]
+    fn an_unsent_request_neither_answers_nor_gives_up_its_id() {
+        let mut e = headset_stalled();
+        // Another program uses 0xD and 0xE here.
+        for f in [
+            l(&[0x11, 0xFF, 0x00, 0x1D, 0x04, 0x02, 0x00]),
+            l(&[0x11, 0xFF, 0x00, 0x1E, 0x04, 0x02, 0x00]),
+        ] {
+            assert!(input(&mut e, LONG_C, &f, 2).is_empty());
+        }
+        // The 0xB lookup is given up (its late reply may still come): 0xC is next.
+        e.on_tick(4_001);
+        e.on_tick(6_001);
+        let gk = e.group_key();
+        let a = e.on_grant(&grant_at(6, &gk, Trigger::Rediscovery, 6_001), 6_001);
+        let ping = sw(headset_ping(), 0x0C);
+        assert_eq!(sent(&a), vec![ping.clone()]);
+        // The 0xC ping never goes out.
+        e.on_write_not_sent(LONG_C, &ping);
+        // A reply with its id answers nothing.
+        let reply = l(&[0x11, 0xFF, 0x00, 0x1C, 0x04, 0x02, 0x5A]);
+        assert!(input(&mut e, LONG_C, &reply, 6_002).is_empty());
+        assert!(e.in_flight.contains_key(&DIRECT));
+        // It times out, discovery is retried, and the late 0xB reply turns up meanwhile.
+        e.on_tick(6_001 + 4_000);
+        let late = l(&[0x11, 0xFF, 0x00, 0x0B, 0x05]);
+        assert!(input(&mut e, LONG_C, &late, 15_000).is_empty());
+        e.on_tick(20_001);
+        let a = e.on_grant(&grant_at(7, &gk, Trigger::Rediscovery, 20_001), 20_001);
+        // Still 0xC: 0xB stays the given-up id, whatever happened to the unsent ping.
+        assert_eq!(sent(&a), vec![ping]);
     }
 
     #[test]
@@ -2008,13 +2297,13 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         e.on_tick(6_001);
         let gk = e.group_key();
         let a = e.on_grant(&grant_at(6, &gk, Trigger::Rediscovery, 6_001), 6_001);
-        assert_eq!(sent(&a), vec![headset_ping()]);
+        assert_eq!(sent(&a), vec![sw(headset_ping(), 0x0C)]);
 
-        run(&mut e, &headset_script(), 6_002);
+        run(&mut e, &script_sw(headset_script(), 0x0C), 6_002);
         let a = input(
             &mut e,
             LONG_C,
-            &l(&[0x11, 0xFF, 0x08, 0x0B, 0x0E, 0xF4, 0x01]),
+            &l(&[0x11, 0xFF, 0x08, 0x0C, 0x0E, 0xF4, 0x01]),
             6_003,
         );
         assert!(matches!(a.as_slice(), [Action::Register { .. }]), "{a:?}");
@@ -2026,13 +2315,14 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         let mut e = headset_stalled();
         let gk = e.group_key();
         let mut now = 4_001;
-        for (id, delay) in (6..).zip([2_000, 10_000, 60_000]) {
+        // Each request given up moves the software id on, wrapping back to 0xB.
+        for ((id, delay), sw_id) in (6..).zip([2_000, 10_000, 60_000]).zip([0x0C, 0x0D, 0x0E]) {
             let retry_at = Some(now + delay);
             assert_eq!(e.on_tick(now), vec![Action::DiscoveryFailed { retry_at }]);
             now += delay;
             assert_eq!(e.on_tick(now), vec![Action::Rediscover]);
             let a = e.on_grant(&grant_at(id, &gk, Trigger::Rediscovery, now), now);
-            assert_eq!(sent(&a), vec![headset_ping()]);
+            assert_eq!(sent(&a), vec![sw(headset_ping(), sw_id)]);
             // The ping goes unanswered.
             now += Ms::from(DEVICE_TIMEOUT_MS);
         }
@@ -2273,7 +2563,8 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
                 grant: GrantId(2),
                 collection: SHORT_C,
                 kind: ReportKind::Output,
-                bytes: read,
+                // The first read was given up: a late reply to it is not the retry's.
+                bytes: sw(read, 0x0C),
                 deadline: None,
             }]
         );
@@ -2479,6 +2770,75 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
     }
 
     #[test]
+    fn an_id_another_program_uses_on_one_slot_stays_free_on_others() {
+        let mut e = receiver_notified();
+        let gk = e.group_key();
+        input(
+            &mut e,
+            SHORT_C,
+            &[0x10, 0x01, 0x41, 0x04, 0x00, 0x93, 0x40],
+            3,
+        );
+        let ping = s(&[0x10, 1, 0x00, 0x1B, 0x00, 0x00, 0x5A]);
+        assert_eq!(
+            sent(&e.on_grant(&grant(2, &gk, Trigger::Connected), 10)),
+            vec![ping.clone()]
+        );
+        // Another program uses 0xC with slot 2: only slot 2 avoids it.
+        let other = l(&[0x11, 2, 0x00, 0x1C, 0x04, 0x02, 0x00]);
+        assert!(input(&mut e, LONG_C, &other, 11).is_empty());
+        e.on_tick(10 + 4_000);
+
+        // Slot 1's late reply; its next ping moves on to 0xC all the same.
+        let late = l(&[0x11, 1, 0x00, 0x1B, 0x04, 0x02, 0x5A]);
+        let a = input(&mut e, LONG_C, &late, 4_100);
+        assert_eq!(a, vec![Action::Connected(gk.clone())]);
+        assert_eq!(
+            sent(&e.on_grant(&grant(3, &gk, Trigger::Connected), 4_101)),
+            vec![sw(ping, 0x0C)]
+        );
+    }
+
+    #[test]
+    fn a_slot_keeps_its_own_software_ids() {
+        // The receiver's slot report times out: its own id moves on, the slots' do not.
+        let mut e = HidppEngine::new(&receiver_group(), &catalog());
+        let gk = e.group_key();
+        e.on_grant(&grant(1, &gk, Trigger::Arrival), 0);
+        input(
+            &mut e,
+            SHORT_C,
+            &s(&[0x10, 0xFF, 0x81, 0x00, 0x00, 0x01, 0x00]),
+            1,
+        );
+        assert!(e.on_tick(1_000).is_empty());
+        let pings = sent(&e.on_tick(1_001));
+        assert_eq!(pings.len(), 6);
+        assert!(pings.iter().all(|p| p[3] == 0x1B), "{pings:02X?}");
+        // Slots 5 and 6 are empty; 1 to 4 stay silent: four pings given up, as many as
+        // there are ids, so one shared id would be back at slot 1's given-up one.
+        for slot in [5, 6] {
+            input(
+                &mut e,
+                SHORT_C,
+                &s(&[0x10, slot, 0x8F, 0x00, 0x1B, 0x08]),
+                2_000,
+            );
+        }
+        e.on_tick(1_001 + 4_000);
+
+        // Slot 1's late reply is a link-up; its next ping carries 0xC, after its own 0xB.
+        let late = l(&[0x11, 1, 0x00, 0x1B, 0x04, 0x02, 0x5A]);
+        let a = input(&mut e, LONG_C, &late, 5_100);
+        assert_eq!(a, vec![Action::Connected(gk.clone())]);
+        let a = e.on_grant(&grant(2, &gk, Trigger::Connected), 5_101);
+        assert_eq!(sent(&a), vec![s(&[0x10, 1, 0x00, 0x1C, 0x00, 0x00, 0x5A])]);
+        // Another copy of the late reply does not answer it.
+        input(&mut e, LONG_C, &late, 5_102);
+        assert!(e.in_flight.contains_key(&1));
+    }
+
+    #[test]
     fn late_slot_reply_counts_as_link_up() {
         let mut e = receiver_notified();
         let gk = e.group_key();
@@ -2499,13 +2859,14 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         // Already pending: a second late frame asks nothing more.
         assert!(input(&mut e, LONG_C, &late, 10 + 4_501).is_empty());
 
+        // The ping was given up: rediscovery uses the next software id.
         let a = e.on_grant(&grant(3, &gk, Trigger::Connected), 10 + 4_502);
-        assert_eq!(sent(&a), vec![s(&[0x10, 1, 0x00, 0x1B, 0x00, 0x00, 0x5A])]);
-        run(&mut e, &mouse_script(), 10 + 4_503);
+        assert_eq!(sent(&a), vec![s(&[0x10, 1, 0x00, 0x1C, 0x00, 0x00, 0x5A])]);
+        run(&mut e, &script_sw(mouse_script(), 0x0C), 10 + 4_503);
         let a = input(
             &mut e,
             LONG_C,
-            &l(&[0x11, 1, 6, 0x1B, 34, 4, 0, 0]),
+            &l(&[0x11, 1, 6, 0x1C, 34, 4, 0, 0]),
             10 + 4_504,
         );
         assert!(
@@ -2540,7 +2901,7 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         assert_eq!(a, vec![Action::Connected(gk.clone())]);
         assert_eq!(
             sent(&e.on_grant(&grant(3, &gk, Trigger::Connected), 4_101)),
-            vec![ping.clone()]
+            vec![sw(ping.clone(), 0x0C)]
         );
         e.on_tick(4_101 + 4_000);
 
@@ -2558,7 +2919,7 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         assert_eq!(a, vec![Action::Connected(gk.clone())]);
         assert_eq!(
             sent(&e.on_grant(&grant(4, &gk, Trigger::Connected), 8_202)),
-            vec![ping]
+            vec![sw(ping, 0x0D)]
         );
         e.on_tick(8_202 + 4_000);
         let a = input(&mut e, LONG_C, &late, 12_300);
@@ -2568,10 +2929,13 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
     #[test]
     fn late_frames_without_our_software_id_are_not_link_ups() {
         let mut e = receiver_notified();
-        // Battery broadcast (software id 0) and a reply to another program (0x0D).
+        // Battery broadcast (software id 0), a reply to another program (0xF, as the
+        // other HID++ client on the PRO X dongle, owner capture 2026-11-24) and one with
+        // an id of ours that never went to the slot.
         for frame in [
             l(&[0x11, 1, 6, 0x00, 40, 4, 0, 0]),
-            l(&[0x11, 1, 0x00, 0x1D, 0x04, 0x02, 0x5A]),
+            l(&[0x11, 1, 0x00, 0x1F, 0x04, 0x02, 0x5A]),
+            l(&[0x11, 1, 0x00, 0x1C, 0x04, 0x02, 0x5A]),
         ] {
             let a = input(&mut e, LONG_C, &frame, 3);
             assert!(a.is_empty(), "{frame:02X?}: {a:?}");
@@ -2718,6 +3082,39 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
         assert!(matches!(a.as_slice(), [Action::Register { .. }]), "{a:?}");
         assert_eq!(e.next_deadline(), None);
         e
+    }
+
+    #[test]
+    fn hidpp10_register_requests_record_and_rotate_no_id() {
+        let mut e = hidpp10_engine();
+        let key = DeviceKey("logi:C547:1".into());
+        // Only the discovery ping (a feature request) went out with an id.
+        assert_eq!(e.sent_ids.get(&1), Some(&(1 << SW_ID)));
+        // Say an earlier feature request to the slot was given up: 0xC is its next id.
+        e.sw_ids.insert(1, 0x0C);
+        let a = e.on_grant(&grant(3, &key, Trigger::Connected), 100);
+        assert_eq!(sent(&a), vec![s(&[0x10, 1, 0x81, 0x00])]);
+        // The register read carries no id: 0xC never went out. It times out and is
+        // retried: still no id of its own, and the slot's next id stays 0xC.
+        e.on_tick(4_100);
+        assert_eq!(e.sent_ids.get(&1), Some(&(1 << SW_ID)));
+        assert_eq!(e.sw_id(1), 0x0C);
+    }
+
+    #[test]
+    fn hidpp10_notifications_mark_no_id_foreign() {
+        let mut e = hidpp10_engine();
+        // 0x0D battery notification at 60 % (0x3C): byte 3 is the percent, not an id.
+        let a = input(&mut e, SHORT_C, &s(&[0x10, 1, 0x0D, 0x3C, 0x00, 0x00]), 5);
+        assert!(matches!(a.as_slice(), [Action::Update(_)]), "{a:?}");
+        // A link notification for another slot: byte 3 is the protocol, not an id.
+        input(
+            &mut e,
+            SHORT_C,
+            &s(&[0x10, 2, 0x41, 0x0C, 0x00, 0x93, 0x40]),
+            6,
+        );
+        assert!(e.foreign_ids.is_empty(), "{:?}", e.foreign_ids);
     }
 
     #[test]

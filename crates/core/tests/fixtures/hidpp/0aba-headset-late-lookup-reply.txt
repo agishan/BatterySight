@@ -1,0 +1,64 @@
+# PRO X Wireless Gaming Headset 046D:0ABA, long-only collection FF43:0202,
+# device index 0xFF, headset switched on, with another HID++ client busy on
+# its dongle (0aba-headset-stalled-discovery.txt): our first 0x0005 lookup
+# times out and discovery starts over 2 s later. This time the lost answer
+# does arrive, but only after the retry has sent its own 0x0005 lookup.
+#
+# Every root getFeature answer reads `11 FF 00 xB <index>`: nothing in it
+# names the feature asked for. Taken for the retry's lookup, the late answer
+# shifted every later answer onto the next lookup, and the headset was
+# registered with another feature as its battery: online, discharging and no
+# level for good, "?" on the taskbar, Refresh included (owner, 2026-12-04).
+# The late answer carries the software id of the request that timed out, and
+# requests after a timeout go out with the next one (frame::SW_IDS).
+#
+# Synthetic transcript shaped like 0aba-headset-stalled-discovery.txt (same
+# feature indexes, name and reading).
+#
+# Format: `out <short|long> <hex>` is a frame BatterySight writes, `in` one it
+# reads, `@t+<ms>` lets time pass and ticks the hub. Each `in` advances the
+# clock by 1 ms. The `out` lines after an input are the writes that input causes.
+
+# Group arrival at t = 0: ping index 0xFF; the dongle answers (protocol 4.2).
+out long 11 FF 00 1B 00 00 5A
+in  long 11 FF 00 1B 04 02 5A
+# Root getFeature 0x0005, sent at t = 1: no answer in time.
+out long 11 FF 00 0B 00 05 00
+# t = 4 001: the lookup times out; discovery ended without registering.
+@t+4000
+# t = 6 001, 2 s after the failure: discovery starts over with a ping. The
+# lookup was given up, so from here on requests carry software id 0xC.
+@t+2000
+out long 11 FF 00 1C 00 00 5A
+in  long 11 FF 00 1C 04 02 5A
+out long 11 FF 00 0C 00 05 00
+# The first lookup's answer, 6 s late: not an answer to this lookup, no write.
+in  long 11 FF 00 0B 03
+# The retry's answers: 0x0005 -> index 3, 0x0003 -> index 2, 0x1004, 0x1000
+# and 0x1001 absent, 0x1F20 -> index 6.
+in  long 11 FF 00 0C 03
+out long 11 FF 00 0C 00 03 00
+in  long 11 FF 00 0C 02
+out long 11 FF 00 0C 10 04 00
+in  long 11 FF 00 0C 00
+out long 11 FF 00 0C 10 00 00
+in  long 11 FF 00 0C 00
+out long 11 FF 00 0C 10 01 00
+in  long 11 FF 00 0C 00
+out long 11 FF 00 0C 1F 20 00
+in  long 11 FF 00 0C 06
+# 0x0005 fn 0: name length 29; fn 1 at offsets 0 and 16; fn 2: type 8 (headset).
+out long 11 FF 03 0C 00 00 00
+in  long 11 FF 03 0C 1D
+out long 11 FF 03 1C 00 00 00
+in  long 11 FF 03 1C 50 52 4F 20 58 20 57 69 72 65 6C 65 73 73 20 47
+out long 11 FF 03 1C 10 00 00
+in  long 11 FF 03 1C 61 6D 69 6E 67 20 48 65 61 64 73 65 74
+out long 11 FF 03 2C 00 00 00
+in  long 11 FF 03 2C 08
+# 0x0003 fn 0: placeholder unit id FFFFFFFF -> key logi:0ABA:255.
+out long 11 FF 02 0C 00 00 00
+in  long 11 FF 02 0C 01 FF FF FF FF
+# 0x1F20 fn 0: 0x0EB2 = 3762 mV, discharging -> registered online at 51 %.
+out long 11 FF 06 0C 00 00 00
+in  long 11 FF 06 0C 0E B2 01

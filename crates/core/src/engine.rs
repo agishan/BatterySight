@@ -4,7 +4,7 @@
 //! under a [`Grant`] handed to it by the hub. It never reads a clock or
 //! touches a handle; the hub decides what reaches the device.
 
-use crate::engines::hidpp::frame::{FIRST_REGISTER_SUB_ID, LONG, SHORT, SW_ID};
+use crate::engines::hidpp::frame::{self, FIRST_REGISTER_SUB_ID, LONG, SHORT};
 use crate::hid::{CollectionId, CollectionRole, ReportKind, ReportOrigin};
 use crate::model::{DeviceKey, DeviceUpdate, Presence};
 use crate::scheduler::{Capabilities, Grant, GrantId};
@@ -210,7 +210,7 @@ pub(crate) fn write_allowed<'a>(
                 ..
             } if destination.target() == HidppTarget::Device
                 && command < FIRST_REGISTER_SUB_ID
-                && address & 0x0F == SW_ID
+                && frame::is_ours(address & 0x0F)
                 && address >> 4 == function
                 && *feature_id
                     .get_or_insert_with(|| engine.feature_id_for_index(index, command))
@@ -291,6 +291,10 @@ pub trait Engine {
     ) -> Vec<Action> {
         Vec::new()
     }
+    /// `bytes`, a write this engine proposed on `collection`, never went out: the hub
+    /// refused it or the transport could not start it. The request it carries stays the
+    /// engine's to time out.
+    fn on_write_not_sent(&mut self, _collection: CollectionId, _bytes: &[u8]) {}
     fn on_tick(&mut self, now: Ms) -> Vec<Action>;
     /// When `on_tick` next needs to run, if ever.
     fn next_deadline(&self) -> Option<Ms>;

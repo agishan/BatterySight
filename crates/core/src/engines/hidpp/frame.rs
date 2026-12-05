@@ -9,11 +9,37 @@
 //! Every frame is `[report_id, device_index, sub_id | feature_index,
 //! address | function<<4 | software_id, params…]`. HID++ 2.0 devices echo the
 //! requester's software id in the low nibble of byte 3; as Solaar does, we
-//! send a fixed non-zero id so our replies can be told apart from other
-//! software's and from device notifications (which carry software id 0).
+//! send a non-zero id so our replies can be told apart from other software's
+//! and from device notifications (which carry software id 0).
+//!
+//! Nothing else in a reply names its request: every root getFeature answer
+//! is `[report_id, device_index, 0x00, 0x0B, feature_index…]` whichever feature was asked for. So an
+//! engine moves on to the next of [`SW_IDS`] whenever it gives up on a request,
+//! and a reply that comes after its request timed out cannot be taken for a
+//! later one's. It skips any of them it has seen on another program's replies
+//! ([`feature_sw_id`]): Windows hands every reader of a device all its reports.
 
-/// Software id stamped into every HID++ 2.0 request we send.
+use std::ops::RangeInclusive;
+
+/// Software id of the first HID++ 2.0 request an engine sends.
 pub const SW_ID: u8 = 0x0B;
+/// The software ids we send with, in turn. 0x0 marks notifications and another HID++
+/// client on the PRO X Wireless dongle uses 0xF (owner capture 2026-11-24).
+pub const SW_IDS: RangeInclusive<u8> = SW_ID..=0x0E;
+
+/// Whether `sw_id` (the low nibble of byte 3) is one of ours.
+pub fn is_ours(sw_id: u8) -> bool {
+    SW_IDS.contains(&sw_id)
+}
+
+/// The software id after `sw_id` in [`SW_IDS`], wrapping round.
+pub fn next_sw_id(sw_id: u8) -> u8 {
+    if sw_id >= *SW_IDS.end() || sw_id < *SW_IDS.start() {
+        *SW_IDS.start()
+    } else {
+        sw_id + 1
+    }
+}
 /// Short HID++ report id.
 pub const SHORT: u8 = 0x10;
 /// Long HID++ report id.
@@ -53,13 +79,25 @@ pub fn request(
     frame
 }
 
-/// Builds a HID++ 2.0 feature request (`function` is 0..=15).
+/// Builds a HID++ 2.0 feature request (`function` is 0..=15) with software id [`SW_ID`].
 pub fn fap(report_id: u8, index: u8, feature_index: u8, function: u8, params: &[u8]) -> Vec<u8> {
+    fap_as(report_id, index, feature_index, function, SW_ID, params)
+}
+
+/// [`fap`] with software id `sw_id`.
+pub fn fap_as(
+    report_id: u8,
+    index: u8,
+    feature_index: u8,
+    function: u8,
+    sw_id: u8,
+    params: &[u8],
+) -> Vec<u8> {
     request(
         report_id,
         index,
         feature_index,
-        function_byte(function),
+        function_byte(function, sw_id),
         params,
     )
 }
@@ -101,10 +139,22 @@ impl ReplyAddress {
 
 /// Classifies `frame` against a [`fap`] request with the same arguments.
 pub fn match_fap(frame: &[u8], from: ReplyAddress, feature_index: u8, function: u8) -> Reply<'_> {
+    match_fap_as(frame, from, feature_index, function, SW_ID)
+}
+
+/// Classifies `frame` against a [`fap_as`] request with the same arguments: a reply
+/// carrying another software id is not this request's.
+pub fn match_fap_as(
+    frame: &[u8],
+    from: ReplyAddress,
+    feature_index: u8,
+    function: u8,
+    sw_id: u8,
+) -> Reply<'_> {
     if !from.matches(frame) {
         return Reply::NotMine;
     }
-    let fn_sw = function_byte(function);
+    let fn_sw = function_byte(function, sw_id);
     match *frame {
         [_, _, f, fs, ..] if f == feature_index && fs == fn_sw => Reply::Ok(&frame[HEADER_LEN..]),
         [_, _, HIDPP20_ERROR, f, fs, code, ..] if f == feature_index && fs == fn_sw => {
@@ -115,6 +165,24 @@ pub fn match_fap(frame: &[u8], from: ReplyAddress, feature_index: u8, function: 
             Reply::Err10(code)
         }
         _ => Reply::NotMine,
+    }
+}
+
+/// The device index and software id of `frame` when it is a HID++ 2.0 feature report:
+/// a reply, an error to a feature request or a notification (software id 0). `None` for
+/// register traffic and other reports.
+pub fn feature_sw_id(frame: &[u8]) -> Option<(u8, u8)> {
+    match *frame {
+        [SHORT | LONG, index, HIDPP20_ERROR, _, fn_sw, ..] => Some((index, fn_sw & 0x0F)),
+        [SHORT | LONG, index, HIDPP10_ERROR, sub, fn_sw, ..] if sub < FIRST_REGISTER_SUB_ID => {
+            Some((index, fn_sw & 0x0F))
+        }
+        [SHORT | LONG, index, feature_index, fn_sw, ..]
+            if feature_index < FIRST_REGISTER_SUB_ID =>
+        {
+            Some((index, fn_sw & 0x0F))
+        }
+        _ => None,
     }
 }
 
@@ -130,9 +198,10 @@ pub fn match_register(frame: &[u8], from: ReplyAddress, sub_id: u8, address: u8)
     }
 }
 
-fn function_byte(function: u8) -> u8 {
+fn function_byte(function: u8, sw_id: u8) -> u8 {
     debug_assert!(function < 0x10, "HID++ function out of range: {function}");
-    function << 4 | SW_ID
+    debug_assert!(is_ours(sw_id), "not one of our software ids: {sw_id:#x}");
+    function << 4 | sw_id
 }
 
 #[cfg(test)]
@@ -242,6 +311,58 @@ mod tests {
         // A DJ report (id 0x20) whose bytes happen to line up.
         let dj = [0x20, 0xFF, 0x81, 0x00, 0x00, 0x01, 0x00];
         assert_eq!(match_register(&dj, Exact(0xFF), 0x81, 0x00), Reply::NotMine);
+    }
+
+    #[test]
+    fn sw_ids_cycle_from_0b_to_0e() {
+        let mut id = SW_ID;
+        let mut seen = vec![id];
+        for _ in 0..4 {
+            id = next_sw_id(id);
+            seen.push(id);
+        }
+        assert_eq!(seen, [0x0B, 0x0C, 0x0D, 0x0E, 0x0B]);
+        assert!(!is_ours(0x00), "notifications");
+        assert!(!is_ours(0x0F), "the other client on the PRO X dongle");
+    }
+
+    #[test]
+    fn match_fap_as_wants_the_request_sw_id() {
+        let late = long(&[0x11, 0xFF, 0x00, 0x0B, 0x03]);
+        assert_eq!(match_fap_as(&late, Direct, 0x00, 0, 0x0C), Reply::NotMine);
+        assert_eq!(
+            match_fap_as(&late, Direct, 0x00, 0, 0x0B),
+            Reply::Ok(&late[4..])
+        );
+        assert_eq!(
+            fap_as(0x11, 0xFF, 0x00, 0, 0x0C, &[0x00, 0x05])[3],
+            0x0C,
+            "stamped"
+        );
+        let err = long(&[0x11, 0xFF, 0xFF, 0x06, 0x0B, 0x05]);
+        assert_eq!(match_fap_as(&err, Direct, 0x06, 0, 0x0C), Reply::NotMine);
+    }
+
+    #[test]
+    fn feature_sw_id_reads_replies_and_errors_only() {
+        let reply = long(&[0x11, 0xFF, 0x00, 0x1C, 0x04]);
+        assert_eq!(feature_sw_id(&reply), Some((0xFF, 0x0C)));
+        let err20 = long(&[0x11, 0x01, 0xFF, 0x05, 0x1D, 0x05]);
+        assert_eq!(feature_sw_id(&err20), Some((0x01, 0x0D)));
+        let err10 = [0x10, 0x02, 0x8F, 0x00, 0x1E, 0x09, 0x00];
+        assert_eq!(feature_sw_id(&err10), Some((0x02, 0x0E)));
+        let notification = long(&[0x11, 0xFF, 0x06, 0x00, 0x0E, 0xB2, 0x01]);
+        assert_eq!(feature_sw_id(&notification), Some((0xFF, 0x00)));
+        // Register traffic and its errors carry no software id.
+        assert_eq!(
+            feature_sw_id(&[0x10, 0xFF, 0x81, 0x00, 0x00, 0x01, 0x00]),
+            None
+        );
+        assert_eq!(
+            feature_sw_id(&[0x10, 0xFF, 0x8F, 0x80, 0x02, 0x03, 0x00]),
+            None
+        );
+        assert_eq!(feature_sw_id(&long(&[0x20, 0x01, 0x05, 0x1B])), None);
     }
 
     #[test]

@@ -461,3 +461,11 @@ fn headset_stalled_discovery_is_retried() {
     let hub = replay(name, text, headset());
     check(&hub, name, &pro_x_headset(51, 3762, Presence::Online));
 }
+
+#[test]
+fn late_lookup_reply_is_not_taken_for_a_later_lookup() {
+    let name = "0aba-headset-late-lookup-reply.txt";
+    let text = include_str!("fixtures/hidpp/0aba-headset-late-lookup-reply.txt");
+    let hub = replay(name, text, headset());
+    check(&hub, name, &pro_x_headset(51, 3762, Presence::Online));
+}

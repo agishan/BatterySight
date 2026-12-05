@@ -36,6 +36,11 @@ pub enum HubInput {
         collection: CollectionId,
         id: FeatureSetId,
     },
+    /// The transport could not start `bytes`, an admitted write on `collection`.
+    WriteNotSent {
+        collection: CollectionId,
+        bytes: Vec<u8>,
+    },
     Resume,
     RefreshNow,
     /// Audible activity on the physical device, not evidence that it is awake.
@@ -262,6 +267,13 @@ impl Hub {
                     let gid = route.group;
                     let actions = slot.engine.on_feature_set_complete(collection, id, now);
                     self.apply(gid, actions, None, now, &mut pass);
+                }
+            }
+            HubInput::WriteNotSent { collection, bytes } => {
+                if let Some(route) = self.routes.get(&collection)
+                    && let Some(slot) = self.engines.get_mut(&route.group)
+                {
+                    slot.engine.on_write_not_sent(collection, &bytes);
                 }
             }
             HubInput::Resume => self.request_all(Trigger::Resume, now, &mut pass),
@@ -897,11 +909,16 @@ impl Hub {
                                 issued_ms: now,
                             }),
                         }),
-                        Err(reason) => pass.out.push(HubOutput::WriteRefused {
-                            kind,
-                            collection,
-                            reason,
-                        }),
+                        Err(reason) => {
+                            if let Some(slot) = self.engines.get_mut(&gid) {
+                                slot.engine.on_write_not_sent(collection, &bytes);
+                            }
+                            pass.out.push(HubOutput::WriteRefused {
+                                kind,
+                                collection,
+                                reason,
+                            });
+                        }
                     }
                 }
                 Action::Register {
@@ -1155,6 +1172,7 @@ mod tests {
     enum Call {
         Grant(Grant),
         Report(CollectionId, ReportOrigin, Vec<u8>),
+        NotSent(CollectionId, Vec<u8>),
         Tick(Ms),
     }
 
@@ -1258,6 +1276,13 @@ mod tests {
             s.calls
                 .push(Call::Report(collection, origin, bytes.to_vec()));
             s.on_report.pop_front().unwrap_or_default()
+        }
+
+        fn on_write_not_sent(&mut self, collection: CollectionId, bytes: &[u8]) {
+            self.script
+                .borrow_mut()
+                .calls
+                .push(Call::NotSent(collection, bytes.to_vec()));
         }
 
         fn on_tick(&mut self, now: Ms) -> Vec<Action> {
@@ -1541,6 +1566,35 @@ quirks = { query_wakes = true }
     }
 
     #[test]
+    fn a_write_the_transport_could_not_start_reaches_its_engine() {
+        let f = fake();
+        let mut hub = hub(&[(1, &f)]);
+        hub.handle(logi(1), 0);
+        let out = hub.handle(
+            HubInput::WriteNotSent {
+                collection: coll(1),
+                bytes: vec![0xA5, 0x42],
+            },
+            5,
+        );
+        assert!(out.is_empty(), "{out:?}");
+        assert_eq!(
+            f.borrow().calls.last(),
+            Some(&Call::NotSent(coll(1), vec![0xA5, 0x42]))
+        );
+        // A collection no engine owns: nobody to tell.
+        let before = f.borrow().calls.len();
+        hub.handle(
+            HubInput::WriteNotSent {
+                collection: CollectionId(99),
+                bytes: vec![0xA5],
+            },
+            6,
+        );
+        assert_eq!(f.borrow().calls.len(), before);
+    }
+
+    #[test]
     fn send_without_valid_grant_is_dropped() {
         let f = fake();
         f.borrow_mut()
@@ -1552,9 +1606,14 @@ quirks = { query_wakes = true }
         let out = hub.handle(report(1), 5);
 
         assert!(sends(&out).is_empty(), "{out:?}");
+        // The report reached the engine, which then hears its write was refused.
+        let calls = f.borrow().calls.clone();
         assert_eq!(
-            f.borrow().calls.last(),
-            Some(&Call::Report(coll(1), ReportOrigin::Input, vec![0x11]))
+            calls[calls.len() - 2..],
+            [
+                Call::Report(coll(1), ReportOrigin::Input, vec![0x11]),
+                Call::NotSent(coll(1), vec![0xB0]),
+            ]
         );
     }
 
@@ -1622,6 +1681,18 @@ quirks = { query_wakes = true }
                 refused(ReportKind::Output, coll(1), WriteRefusal::Grant),
             ]
         );
+        // The engine hears of every refusal, with the bytes it proposed.
+        let calls = &f.borrow().calls;
+        let told: Vec<_> = calls
+            .iter()
+            .filter_map(|c| match c {
+                Call::NotSent(collection, bytes) => Some((*collection, bytes.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(told.len(), 7, "{told:?}");
+        assert_eq!(told[0], (CollectionId(99), valid.to_vec()));
+        assert_eq!(told[6], (coll(1), valid.to_vec()));
     }
 
     #[test]
