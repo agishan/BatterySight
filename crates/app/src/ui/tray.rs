@@ -8,9 +8,9 @@ use batterysight_core::model::DeviceKey;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::HiDpi::{GetDpiForSystem, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_WARNING, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
-    Shell_NotifyIconW,
+    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIIF_WARNING, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4,
+    NOTIFYICONDATAW, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON, SM_CXSMICON};
 
@@ -85,12 +85,21 @@ pub(super) enum Action {
     Delete,
 }
 
+/// The icon a balloon shows beside its title.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tone {
+    /// Low battery.
+    Warning,
+    /// A question or a tip, such as the autostart offer.
+    Info,
+}
+
 /// Drawing and showing icons; [`NotifyArea`] in the app.
 pub(super) trait Shell {
     fn render(&mut self, view: Option<&DeviceView>, light: bool) -> Option<HICON>;
     fn notify(&mut self, action: Action, id: u32, content: Option<(HICON, &str)>) -> bool;
-    /// Shows a warning balloon (a toast on Windows 10 and 11) from icon `id`.
-    fn balloon(&mut self, id: u32, title: &str, text: &str) -> bool;
+    /// Shows a balloon (a toast on Windows 10 and 11) from icon `id`.
+    fn balloon(&mut self, id: u32, title: &str, text: &str, tone: Tone) -> bool;
     fn destroy(&mut self, icon: HICON);
 }
 
@@ -204,14 +213,17 @@ impl Shell for NotifyArea {
         }
     }
 
-    fn balloon(&mut self, id: u32, title: &str, text: &str) -> bool {
+    fn balloon(&mut self, id: u32, title: &str, text: &str, tone: Tone) -> bool {
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.host,
             uID: id,
             // NIF_SHOWTIP again: a call without it turns the icon's tooltip off.
             uFlags: NIF_INFO | NIF_SHOWTIP,
-            dwInfoFlags: NIIF_WARNING,
+            dwInfoFlags: match tone {
+                Tone::Warning => NIIF_WARNING,
+                Tone::Info => NIIF_INFO,
+            },
             ..Default::default()
         };
         copy_wide(&mut data.szInfoTitle, title);
@@ -338,6 +350,8 @@ pub(super) mod tests {
         pub(in crate::ui) calls: Vec<(Action, u32, Option<String>)>,
         /// Balloons shown: icon id and text.
         pub(in crate::ui) balloons: Vec<(u32, String)>,
+        /// Each balloon's icon, in the same order.
+        pub(in crate::ui) tones: Vec<Tone>,
         pub(in crate::ui) destroyed: Vec<usize>,
     }
 
@@ -356,11 +370,12 @@ pub(super) mod tests {
             !self.refused.contains(&id)
         }
 
-        fn balloon(&mut self, id: u32, _title: &str, text: &str) -> bool {
+        fn balloon(&mut self, id: u32, _title: &str, text: &str, tone: Tone) -> bool {
             if self.refused.contains(&id) {
                 return false;
             }
             self.balloons.push((id, text.to_owned()));
+            self.tones.push(tone);
             true
         }
 

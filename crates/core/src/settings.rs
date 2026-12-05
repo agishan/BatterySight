@@ -66,6 +66,9 @@ pub struct Settings {
     pub monitors: MonitorChoice,
     pub display: DisplayMode,
     pub autostart: bool,
+    /// Whether the one-time "Start with Windows?" notification has been shown, so it never
+    /// shows again, whatever the answer.
+    pub autostart_offered: bool,
     /// Each device's last seen name, so the history can name devices not connected now.
     pub names: BTreeMap<DeviceKey, String>,
 }
@@ -162,6 +165,11 @@ impl Settings {
                 .as_bool()
                 .ok_or_else(|| invalid("autostart", "expected true or false"))?;
         }
+        if let Some(value) = table.get("autostart_offered") {
+            settings.autostart_offered = value
+                .as_bool()
+                .ok_or_else(|| invalid("autostart_offered", "expected true or false"))?;
+        }
         Ok(settings)
     }
 
@@ -192,6 +200,7 @@ impl Settings {
         let _ = writeln!(out, "monitors = {monitors}");
         let _ = writeln!(out, "display = {}", quote(display));
         let _ = writeln!(out, "autostart = {}", self.autostart);
+        let _ = writeln!(out, "autostart_offered = {}", self.autostart_offered);
         out.push_str("\n[thresholds]\n");
         for (key, threshold) in &self.thresholds {
             let value = match threshold.clamped() {
@@ -423,6 +432,7 @@ mod tests {
             monitors: MonitorChoice::Named(r"\\.\DISPLAY2".into()),
             display: DisplayMode::Tray,
             autostart: true,
+            autostart_offered: true,
             names: [
                 (key("bt:0000000000000000000000000000000A"), "Buds".into()),
                 (key("pad:wgi:1"), "Pad \"one\" \\ ünï".into()),
@@ -475,8 +485,9 @@ mod tests {
         );
         assert_eq!(settings.display, DisplayMode::Tray);
         assert!(settings.autostart);
-        // A file from before names were kept.
+        // A file from before names were kept, and before the autostart offer.
         assert!(settings.names.is_empty());
+        assert!(!settings.autostart_offered);
 
         assert_eq!(Settings::from_toml(""), Ok(Settings::default()));
     }
@@ -528,6 +539,7 @@ mod tests {
             "order = [1]",
             "hidden = [true]",
             "autostart = \"yes\"",
+            "autostart_offered = 1",
             "display = \"tiles\"",
             "monitors = \"left\"",
             "monitors = { name = \"x\" }",

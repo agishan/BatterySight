@@ -75,7 +75,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime;
-use windows::Win32::UI::Shell::{NIN_SELECT, NINF_KEY};
+use windows::Win32::UI::Shell::{
+    NIN_BALLOONHIDE, NIN_BALLOONTIMEOUT, NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetCursorPos, GetMessageW, IDC_ARROW, KillTimer, LoadCursorW, LoadIconW, MSG,
@@ -379,6 +381,9 @@ const WM_APP_HOVER_END: u32 = WM_APP + 17;
 /// The cursor moved on a tray icon: bring the tooltips' ages up to date (queued once
 /// however many moves).
 const WM_APP_TIPS: u32 = WM_APP + 18;
+/// A balloon was clicked, timed out or hidden; `wparam`: the tray callback's `lparam`
+/// (`NOTIFYICON_VERSION_4`: the event in the low word, the icon id in the high word).
+const WM_APP_BALLOON: u32 = WM_APP + 19;
 
 /// Beats the watchdog while widgets exist, also inside the menu's modal loop.
 const HEARTBEAT_TIMER: usize = 1;
@@ -518,6 +523,7 @@ pub fn run(options: &Options, store: Store, mut settings: Settings, samples: Vec
         self_retry: None,
         alerts: Alerts::default(),
         notifier: Notifier::new(host),
+        offer_pending: false,
         history,
         recorder: Recorder::default(),
         card: Card::new(host),
@@ -527,6 +533,7 @@ pub fn run(options: &Options, store: Store, mut settings: Settings, samples: Vec
     ui.session_break();
     ui.record(&states);
     ui.schedule_self_retry();
+    ui.offer_autostart(settings_loaded());
     UI.with(|cell| *cell.borrow_mut() = Some(ui));
     let mut msg = MSG::default();
     // SAFETY: `msg` outlives each call. GetMessageW returns -1 on error, 0 on WM_QUIT.
@@ -583,6 +590,10 @@ struct Ui {
     /// Which devices may raise a low-battery notification; in memory only.
     alerts: Alerts,
     notifier: Notifier,
+    /// Whether the temporary icon's balloon is the autostart offer, so a click on it turns
+    /// autostart on. Cleared when it is clicked, times out or is hidden, or a low-battery
+    /// warning takes its place.
+    offer_pending: bool,
     /// Each device's samples of the last 30 days, in time order: loaded at startup, then
     /// those recorded since.
     history: HashMap<DeviceKey, Vec<Sample>>,
@@ -682,7 +693,15 @@ impl Ui {
                     self.schedule_self_retry();
                 }
             }
-            WM_APP_NOTIFY_DONE => self.notifier.remove(),
+            WM_APP_NOTIFY_DONE => {
+                self.offer_pending = false;
+                self.notifier.remove();
+            }
+            WM_APP_BALLOON => {
+                if offer_answer(&mut self.offer_pending, wp.0) == Some(true) {
+                    self.apply(MenuCommand::Autostart(true));
+                }
+            }
             // Nothing is observed while the PC sleeps. Recorded as it goes, the break is
             // queued ahead of whatever the resume brings; recorded again on resume, it also
             // covers a reading taken between the suspend notice and the sleep (a no-op for
@@ -724,7 +743,21 @@ impl Ui {
         {
             v.tooltip = Tips::new(&self.history).text(s);
         }
+        // The warning replaces any autostart offer still showing.
+        self.offer_pending = false;
         self.notifier.show(&alerts, on, view.as_ref(), self.light);
+    }
+
+    /// At startup, once ever: offers to start with Windows ([`should_offer_autostart`]),
+    /// and remembers that it did, whatever the answer.
+    fn offer_autostart(&mut self, settings_loaded: bool) {
+        if !should_offer_autostart(&self.settings, self.exe.is_some(), settings_loaded) {
+            return;
+        }
+        self.settings.autostart_offered = true;
+        self.save();
+        self.offer_pending = true;
+        self.notifier.offer_autostart(self.light);
     }
 
     /// Records the samples `states` give (hidden devices too).
@@ -1139,6 +1172,26 @@ impl Ui {
     }
 }
 
+/// Whether to offer "Start with Windows" at startup: not yet offered, not already on, the
+/// exe path is known (the Run value needs it), and the settings file was loaded, so saving
+/// that it was offered never replaces settings that could not be read.
+fn should_offer_autostart(settings: &Settings, exe_known: bool, settings_loaded: bool) -> bool {
+    !settings.autostart_offered && !settings.autostart && exe_known && settings_loaded
+}
+
+/// What a balloon event (`lparam`, `NOTIFYICON_VERSION_4`) says about a pending autostart
+/// offer: `Some(true)` it was clicked, `Some(false)` it went without a click, `None` it was
+/// not about the offer. Any answer ends the offer.
+fn offer_answer(pending: &mut bool, lparam: usize) -> Option<bool> {
+    let event = (lparam & 0xFFFF) as u32;
+    let icon = ((lparam >> 16) & 0xFFFF) as u32;
+    if !*pending || icon != notify::TEMP_ICON_ID {
+        return None;
+    }
+    *pending = false;
+    Some(event == NIN_BALLOONUSERCLICK)
+}
+
 /// Writes the Run value (on the store's writer thread). A failure is traced and reported
 /// to the UI thread, so the menu's checkmark keeps following the Run value.
 fn write_autostart(exe: &Path, on: bool) {
@@ -1435,12 +1488,17 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 post(WM_APP_MENU);
             } else if event == WM_MOUSEMOVE {
                 post_once(&TIPS_PENDING, WM_APP_TIPS);
+            } else if matches!(
+                event,
+                NIN_BALLOONUSERCLICK | NIN_BALLOONTIMEOUT | NIN_BALLOONHIDE
+            ) {
+                post_with(WM_APP_BALLOON, lp.0 as usize);
             }
         }
         WM_APP_CHANGED..=WM_APP_CHECK_WIDGET
         | WM_APP_SELF_RETRY
         | WM_APP_NOTIFY_DONE
-        | WM_APP_RESUMED..=WM_APP_TIPS => {
+        | WM_APP_RESUMED..=WM_APP_BALLOON => {
             if ui_busy() {
                 // SAFETY: no pointers involved.
                 let _ = unsafe { PostMessageW(Some(hwnd), msg, wp, lp) };
@@ -1516,6 +1574,54 @@ mod tests {
     use super::*;
     use batterysight_core::model::{Source, Verification, Via};
     use batterysight_core::settings::Threshold;
+
+    #[test]
+    fn autostart_is_offered_once_and_only_when_it_could_be_saved() {
+        let fresh = Settings::default();
+        assert!(should_offer_autostart(&fresh, true, true));
+        let offered = Settings {
+            autostart_offered: true,
+            ..Settings::default()
+        };
+        assert!(!should_offer_autostart(&offered, true, true));
+        let on = Settings {
+            autostart: true,
+            ..Settings::default()
+        };
+        assert!(!should_offer_autostart(&on, true, true));
+        // No exe path: the Run value could not be written.
+        assert!(!should_offer_autostart(&fresh, false, true));
+        // Unread settings: saving "offered" would replace them.
+        assert!(!should_offer_autostart(&fresh, true, false));
+    }
+
+    #[test]
+    fn only_a_click_on_the_pending_offer_accepts_it() {
+        let on_temp = |event: u32| (notify::TEMP_ICON_ID as usize) << 16 | event as usize;
+        let mut pending = true;
+        assert_eq!(
+            offer_answer(&mut pending, on_temp(NIN_BALLOONUSERCLICK)),
+            Some(true)
+        );
+        assert!(!pending);
+        // Answered: a second click does nothing.
+        assert_eq!(
+            offer_answer(&mut pending, on_temp(NIN_BALLOONUSERCLICK)),
+            None
+        );
+        for event in [NIN_BALLOONTIMEOUT, NIN_BALLOONHIDE] {
+            let mut pending = true;
+            assert_eq!(offer_answer(&mut pending, on_temp(event)), Some(false));
+            assert!(!pending);
+        }
+        // A click on a device icon's balloon (a low-battery warning in tray mode).
+        let mut pending = true;
+        assert_eq!(
+            offer_answer(&mut pending, 1 << 16 | NIN_BALLOONUSERCLICK as usize),
+            None
+        );
+        assert!(pending);
+    }
 
     /// The views of `states` with `settings`, without tooltips (as for the widget).
     fn shown(states: &[DeviceState], settings: &Settings) -> Vec<DeviceView> {

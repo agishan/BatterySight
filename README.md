@@ -28,7 +28,7 @@
 
 1. Download `batterysight-vX.Y.Z-x64.exe` from [Releases](https://github.com/hani64/BatterySight/releases) and run it. There is nothing to install.
 2. If Windows SmartScreen warns you, choose **More info → Run anyway**. The file is not code-signed yet.
-3. Click BatterySight on the taskbar and choose **Start with Windows**.
+3. On the first launch a notification offers to **Start BatterySight with Windows**: click it to turn that on. Or, any time, click BatterySight on the taskbar and choose **Start with Windows**.
 
 **Update:** exit it, replace the file, start it again. **Uninstall:** untick Start with Windows, exit, delete the file (and `%LOCALAPPDATA%\BatterySight` to remove its settings and history).
 
@@ -114,7 +114,7 @@ Hover over a device for its name, level, status ("Connected", "3 min ago", "Asle
 - Low-battery notification: sent once when an awake, shown, unplugged device drops to its alert level; again after it charges or rises 10 points above it, after you change the level, or after a restart. Devices with only rough levels alert at Low or Critical. In widget mode a temporary tray icon carries it.
 - "Check battery while in use": the device's minimum is the shortest offered (5 min for the PRO X Wireless, 1 min for a Pulsar Fusion2); a shorter value in `settings.toml` counts as the minimum. The first check after a wake or plug-in comes at the minimum.
 - "Show as": a tray choice stays across restarts. When BatterySight switched to tray icons by itself, this menu says why; choosing the widget there retries it.
-- "Start with Windows" uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It shows unticked while Task Manager's Startup apps disables BatterySight; ticking it re-enables it there.
+- "Start with Windows" uses `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`. It shows unticked while Task Manager's Startup apps disables BatterySight; ticking it re-enables it there. The first time BatterySight runs with it off, a notification offers to turn it on; clicking the notification does, ignoring it changes nothing. The offer shows only once (`autostart_offered` in `settings.toml`), and not at all while the settings file cannot be read.
 - One BatterySight runs per session; starting another does nothing.
 
 </details>

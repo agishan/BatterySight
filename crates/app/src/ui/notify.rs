@@ -1,5 +1,6 @@
-//! Low-battery notifications: a warning balloon from a notification-area icon, which
-//! Windows 10 and 11 show as a toast. No AppUserModelID or Start-menu shortcut is needed.
+//! Notifications: a balloon from a notification-area icon, which Windows 10 and 11 show as
+//! a toast. No AppUserModelID or Start-menu shortcut is needed. Low-battery warnings, and
+//! once ever the offer to start with Windows ([`Notifier::offer_autostart`]).
 //!
 //! In tray mode the balloon comes from the alerted device's own icon. Without one (the
 //! widget shows the devices, or the device's icon is missing) a temporary icon
@@ -16,7 +17,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{HICON, KillTimer, SetTimer};
 
-use super::tray::{Action, NotifyArea, Shell};
+use super::tray::{Action, NotifyArea, Shell, Tone};
 use super::{DeviceView, NOTIFY_TIMER};
 use crate::alerts::Alert;
 
@@ -24,13 +25,28 @@ use crate::alerts::Alert;
 pub const TEMP_ICON_ID: u32 = 900;
 /// How long the temporary icon stays after its last notification.
 pub const TEMP_ICON_MS: u32 = 60_000;
-/// Title of every notification.
+/// Title of a low-battery notification.
 const TITLE: &str = "Low battery";
+/// The autostart offer; a click on it turns "Start with Windows" on.
+const OFFER: Balloon<'static> = Balloon {
+    title: "Start BatterySight with Windows?",
+    text: "Click here to see your battery levels every time you sign in. \
+           You can change this later in the menu.",
+    tone: Tone::Info,
+};
 /// Tooltip of a temporary icon drawn without a device.
 const TEMP_TIP: &str = "BatterySight";
 
 /// Whether the notification area has the temporary icon; read by the watchdog's thread.
 static TEMP_SHOWN: AtomicBool = AtomicBool::new(false);
+
+/// What a balloon says.
+#[derive(Clone, Copy)]
+struct Balloon<'a> {
+    title: &'a str,
+    text: &'a str,
+    tone: Tone,
+}
 
 /// Shows notifications for the host window; owns the temporary icon.
 pub struct Notifier {
@@ -56,14 +72,24 @@ impl Notifier {
         view: Option<&DeviceView>,
         light: bool,
     ) {
-        if show(
-            &mut self.temp,
-            &mut self.shell,
-            &text(alerts),
-            on,
-            view,
-            light,
-        ) {
+        let text = text(alerts);
+        let balloon = Balloon {
+            title: TITLE,
+            text: &text,
+            tone: Tone::Warning,
+        };
+        self.post(balloon, on, view, light);
+    }
+
+    /// Offers to start with Windows, from the temporary icon (drawn as the placeholder).
+    /// The host gets `NIN_BALLOONUSERCLICK` if the user clicks it.
+    pub fn offer_autostart(&mut self, light: bool) {
+        self.post(OFFER, None, None, light);
+    }
+
+    /// Shows `balloon` ([`show`]) and schedules the temporary icon's removal.
+    fn post(&mut self, balloon: Balloon, on: Option<u32>, view: Option<&DeviceView>, light: bool) {
+        if show(&mut self.temp, &mut self.shell, balloon, on, view, light) {
             // SAFETY: our own window; setting an existing timer id restarts it.
             let timer =
                 unsafe { SetTimer(Some(self.shell.host), NOTIFY_TIMER, TEMP_ICON_MS, None) };
@@ -107,17 +133,18 @@ fn text(alerts: &[Alert]) -> String {
     lines.join("\n")
 }
 
-/// Shows `text` from icon `on`, else from the temporary icon (added once, drawn like
+/// Shows `balloon` from icon `on`, else from the temporary icon (added once, drawn like
 /// `view`). Returns whether the temporary icon carries it.
 fn show(
     temp: &mut Option<HICON>,
     shell: &mut impl Shell,
-    text: &str,
+    balloon: Balloon,
     on: Option<u32>,
     view: Option<&DeviceView>,
     light: bool,
 ) -> bool {
-    if on.is_some_and(|id| shell.balloon(id, TITLE, text)) {
+    let Balloon { title, text, tone } = balloon;
+    if on.is_some_and(|id| shell.balloon(id, title, text, tone)) {
         return false;
     }
     if temp.is_none() {
@@ -134,7 +161,7 @@ fn show(
         *temp = Some(icon);
     }
     // Refused or not, the icon is removed on schedule.
-    shell.balloon(TEMP_ICON_ID, TITLE, text);
+    shell.balloon(TEMP_ICON_ID, title, text, tone);
     true
 }
 
@@ -151,6 +178,14 @@ mod tests {
     use super::*;
     use crate::ui::tray::tests::{FakeShell, keyed};
     use batterysight_core::model::DeviceKey;
+
+    fn warn(text: &str) -> Balloon<'_> {
+        Balloon {
+            title: TITLE,
+            text,
+            tone: Tone::Warning,
+        }
+    }
 
     fn alert(name: &str, percent: Option<u8>) -> Alert {
         Alert {
@@ -174,7 +209,7 @@ mod tests {
         assert!(!show(
             &mut temp,
             &mut shell,
-            "M is at 10 %",
+            warn("M is at 10 %"),
             Some(2),
             Some(&view),
             false
@@ -192,7 +227,7 @@ mod tests {
         assert!(show(
             &mut temp,
             &mut shell,
-            "first",
+            warn("first"),
             None,
             Some(&view),
             false
@@ -200,7 +235,7 @@ mod tests {
         assert!(show(
             &mut temp,
             &mut shell,
-            "second",
+            warn("second"),
             None,
             Some(&view),
             false
@@ -224,13 +259,36 @@ mod tests {
     }
 
     #[test]
+    fn the_autostart_offer_is_an_info_balloon_from_the_temporary_icon() {
+        let mut shell = FakeShell::default();
+        let mut temp = None;
+        assert!(show(&mut temp, &mut shell, OFFER, None, None, false));
+        assert_eq!(
+            shell.calls,
+            [(Action::Add, TEMP_ICON_ID, Some(TEMP_TIP.to_owned()))]
+        );
+        assert_eq!(shell.balloons, [(TEMP_ICON_ID, OFFER.text.to_owned())]);
+        assert_eq!(shell.tones, [Tone::Info]);
+        // A low-battery warning keeps its warning icon.
+        show(&mut temp, &mut shell, warn("low"), None, None, false);
+        assert_eq!(shell.tones, [Tone::Info, Tone::Warning]);
+    }
+
+    #[test]
     fn refused_device_icon_falls_back_to_the_temporary_icon() {
         let mut shell = FakeShell {
             refused: vec![2],
             ..FakeShell::default()
         };
         let mut temp = None;
-        assert!(show(&mut temp, &mut shell, "low", Some(2), None, false));
+        assert!(show(
+            &mut temp,
+            &mut shell,
+            warn("low"),
+            Some(2),
+            None,
+            false
+        ));
         assert_eq!(
             shell.calls,
             [(Action::Add, TEMP_ICON_ID, Some(TEMP_TIP.to_owned()))]
@@ -245,7 +303,7 @@ mod tests {
             ..FakeShell::default()
         };
         let mut temp = None;
-        assert!(!show(&mut temp, &mut shell, "low", None, None, false));
+        assert!(!show(&mut temp, &mut shell, warn("low"), None, None, false));
         // A half-done add (icon added, version refused) is deleted too.
         assert_eq!(
             shell.calls,
