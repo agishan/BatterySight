@@ -166,6 +166,13 @@ pub struct HidppEngine {
     /// so timeouts on other slots never cycle an index back to an id it gave up. Kept
     /// across `forget`: a late reply to a forgotten slot still has nothing to answer.
     sw_ids: BTreeMap<u8, u8>,
+    /// The software ids sent to each index so far, bit `n` for id `n`: a reply carrying
+    /// one of them may be a late answer of ours.
+    sent_ids: BTreeMap<u8, u16>,
+    /// Ids of ours seen on another program's replies (bit `n` for id `n`): a request
+    /// carrying one could take that program's reply for its answer, so `give_up_request`
+    /// skips them.
+    foreign_ids: u16,
     /// Indices whose link came up while unknown: discovered on the next group grant.
     pending: BTreeSet<u8>,
     /// Slots whose one late-reply rediscovery is used up; re-armed by a 0x41 for
@@ -269,6 +276,8 @@ impl HidppEngine {
             devices: BTreeMap::new(),
             in_flight: BTreeMap::new(),
             sw_ids: BTreeMap::new(),
+            sent_ids: BTreeMap::new(),
+            foreign_ids: 0,
             pending: BTreeSet::new(),
             late_used: BTreeSet::new(),
             wpids: BTreeMap::new(),
@@ -354,6 +363,7 @@ impl HidppEngine {
             self.give_up_request(index);
         }
         let sw_id = self.sw_id(index);
+        *self.sent_ids.entry(index).or_default() |= 1 << sw_id;
         actions.push(Action::Send {
             grant: c.grant,
             collection: self.out,
@@ -379,10 +389,46 @@ impl HidppEngine {
     }
 
     /// A request to `index` is dropped unanswered: later requests to it go out with the
-    /// next software id, so its reply, should it still come, answers none of them.
+    /// next software id another program has not been seen using, so its reply, should it
+    /// still come, answers none of them. With every other id taken, simply the next one.
     fn give_up_request(&mut self, index: u8) {
-        let next = frame::next_sw_id(self.sw_id(index));
-        self.sw_ids.insert(index, next);
+        let current = self.sw_id(index);
+        let mut next = current;
+        let free = loop {
+            next = frame::next_sw_id(next);
+            if next == current {
+                break None;
+            }
+            if self.foreign_ids & 1 << next == 0 {
+                break Some(next);
+            }
+        };
+        self.sw_ids
+            .insert(index, free.unwrap_or_else(|| frame::next_sw_id(current)));
+    }
+
+    /// Whether `sw_id` went out with a request to `index`.
+    fn sent(&self, index: u8, sw_id: u8) -> bool {
+        self.sent_ids
+            .get(&index)
+            .is_some_and(|ids| ids & 1 << sw_id != 0)
+    }
+
+    /// Notes the software id of `frame`, which answers none of our requests: one of ours
+    /// that never went to its index is another program's.
+    fn note_foreign(&mut self, frame: &[u8]) {
+        let Some((index, sw_id)) = frame::feature_sw_id(frame) else {
+            return;
+        };
+        // A direct device may answer as index 0x00 instead of 0xFF.
+        let index = if !self.receiver && index == 0 {
+            DIRECT
+        } else {
+            index
+        };
+        if frame::is_ours(sw_id) && !self.sent(index, sw_id) {
+            self.foreign_ids |= 1 << sw_id;
+        }
     }
 
     /// Pings each idle index in `indices`.
@@ -669,11 +715,11 @@ impl HidppEngine {
             self.forget(index, actions);
             return;
         }
-        // A feature reply carrying our software id from a slot with nothing in flight.
+        // A feature reply carrying a software id we sent the slot, with nothing in flight.
         if self.receiver
             && RECEIVER_SLOTS.contains(&index)
             && sub < FIRST_REGISTER_SUB_ID
-            && frame::is_ours(address & 0x0F)
+            && self.sent(index, address & 0x0F)
         {
             self.late_reply(index, actions);
         }
@@ -900,7 +946,10 @@ impl Engine for HidppEngine {
                     self.advance(index, f.conversation, reply, now, &mut actions);
                 }
             }
-            None => self.on_event(bytes, &mut actions),
+            None => {
+                self.note_foreign(bytes);
+                self.on_event(bytes, &mut actions);
+            }
         }
         self.settle_discovery(now, &mut actions);
         actions
@@ -2048,6 +2097,22 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
     }
 
     #[test]
+    fn timeout_skips_an_id_another_program_uses() {
+        let mut e = headset_stalled();
+        // Another program's ping reply carries 0xC, an id of ours never sent here.
+        let other = l(&[0x11, 0xFF, 0x00, 0x1C, 0x04, 0x02, 0x00]);
+        assert!(input(&mut e, LONG_C, &other, 2).is_empty());
+        e.on_tick(4_001);
+        e.on_tick(6_001);
+        let gk = e.group_key();
+        let a = e.on_grant(&grant_at(6, &gk, Trigger::Rediscovery, 6_001), 6_001);
+        assert_eq!(sent(&a), vec![sw(headset_ping(), 0x0D)]);
+        // Its replies keep answering nothing of ours.
+        assert!(input(&mut e, LONG_C, &other, 6_002).is_empty());
+        assert!(e.in_flight.contains_key(&DIRECT));
+    }
+
+    #[test]
     fn rediscovery_that_succeeds_registers() {
         let mut e = headset_stalled();
         e.on_tick(4_001);
@@ -2656,11 +2721,13 @@ quirks = { voltage_curve = "pro-x-wireless-ghub" }
     #[test]
     fn late_frames_without_our_software_id_are_not_link_ups() {
         let mut e = receiver_notified();
-        // Battery broadcast (software id 0) and a reply to another program (0xF, as the
-        // other HID++ client on the PRO X dongle, owner capture 2026-11-24).
+        // Battery broadcast (software id 0), a reply to another program (0xF, as the
+        // other HID++ client on the PRO X dongle, owner capture 2026-11-24) and one with
+        // an id of ours that never went to the slot.
         for frame in [
             l(&[0x11, 1, 6, 0x00, 40, 4, 0, 0]),
             l(&[0x11, 1, 0x00, 0x1F, 0x04, 0x02, 0x5A]),
+            l(&[0x11, 1, 0x00, 0x1C, 0x04, 0x02, 0x5A]),
         ] {
             let a = input(&mut e, LONG_C, &frame, 3);
             assert!(a.is_empty(), "{frame:02X?}: {a:?}");

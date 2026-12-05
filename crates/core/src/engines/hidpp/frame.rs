@@ -16,7 +16,8 @@
 //! is `[report_id, device_index, 0x00, 0x0B, feature_index…]` whichever feature was asked for. So an
 //! engine moves on to the next of [`SW_IDS`] whenever it gives up on a request,
 //! and a reply that comes after its request timed out cannot be taken for a
-//! later one's.
+//! later one's. It skips any of them it has seen on another program's replies
+//! ([`feature_sw_id`]): Windows hands every reader of a device all its reports.
 
 use std::ops::RangeInclusive;
 
@@ -164,6 +165,24 @@ pub fn match_fap_as(
             Reply::Err10(code)
         }
         _ => Reply::NotMine,
+    }
+}
+
+/// The device index and software id of `frame` when it is a HID++ 2.0 feature report:
+/// a reply, an error to a feature request or a notification (software id 0). `None` for
+/// register traffic and other reports.
+pub fn feature_sw_id(frame: &[u8]) -> Option<(u8, u8)> {
+    match *frame {
+        [SHORT | LONG, index, HIDPP20_ERROR, _, fn_sw, ..] => Some((index, fn_sw & 0x0F)),
+        [SHORT | LONG, index, HIDPP10_ERROR, sub, fn_sw, ..] if sub < FIRST_REGISTER_SUB_ID => {
+            Some((index, fn_sw & 0x0F))
+        }
+        [SHORT | LONG, index, feature_index, fn_sw, ..]
+            if feature_index < FIRST_REGISTER_SUB_ID =>
+        {
+            Some((index, fn_sw & 0x0F))
+        }
+        _ => None,
     }
 }
 
@@ -322,6 +341,28 @@ mod tests {
         );
         let err = long(&[0x11, 0xFF, 0xFF, 0x06, 0x0B, 0x05]);
         assert_eq!(match_fap_as(&err, Direct, 0x06, 0, 0x0C), Reply::NotMine);
+    }
+
+    #[test]
+    fn feature_sw_id_reads_replies_and_errors_only() {
+        let reply = long(&[0x11, 0xFF, 0x00, 0x1C, 0x04]);
+        assert_eq!(feature_sw_id(&reply), Some((0xFF, 0x0C)));
+        let err20 = long(&[0x11, 0x01, 0xFF, 0x05, 0x1D, 0x05]);
+        assert_eq!(feature_sw_id(&err20), Some((0x01, 0x0D)));
+        let err10 = [0x10, 0x02, 0x8F, 0x00, 0x1E, 0x09, 0x00];
+        assert_eq!(feature_sw_id(&err10), Some((0x02, 0x0E)));
+        let notification = long(&[0x11, 0xFF, 0x06, 0x00, 0x0E, 0xB2, 0x01]);
+        assert_eq!(feature_sw_id(&notification), Some((0xFF, 0x00)));
+        // Register traffic and its errors carry no software id.
+        assert_eq!(
+            feature_sw_id(&[0x10, 0xFF, 0x81, 0x00, 0x00, 0x01, 0x00]),
+            None
+        );
+        assert_eq!(
+            feature_sw_id(&[0x10, 0xFF, 0x8F, 0x80, 0x02, 0x03, 0x00]),
+            None
+        );
+        assert_eq!(feature_sw_id(&long(&[0x20, 0x01, 0x05, 0x1B])), None);
     }
 
     #[test]
