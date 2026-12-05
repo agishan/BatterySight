@@ -10,9 +10,11 @@ updates:
       windows:
         patterns: ["windows", "windows-*"]
     ignore:
-      # Stay on the companion-crate lines used by windows 0.62: #[implement]
-      # and Direct2D require matching COM traits and Vector2 types, respectively.
-      # Upgrade all three together when moving to a new windows version line.
+      # Audio COM callbacks and Direct2D require types from the same release lines
+      # as the windows bindings. Allow patches, but upgrade these three together
+      # when moving to a new windows release line.
+      - dependency-name: "windows"
+        versions: [">= 0.63"]
       - dependency-name: "windows-core"
         versions: [">= 0.63"]
       - dependency-name: "windows-numerics"
